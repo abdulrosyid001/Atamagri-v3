@@ -57,6 +57,12 @@
       }
     },
 
+    // Greenhouse remote device config
+    "greenhouse_config": {
+      ".read": "now < 1798761600000",
+      ".write": "now < 1798761600000"
+    },
+
     // System metadata
     "system": {
       ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'admin'",

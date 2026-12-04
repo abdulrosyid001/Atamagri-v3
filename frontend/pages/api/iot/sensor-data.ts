@@ -15,6 +15,13 @@ interface SensorData {
   sol_voltage_V?: number;
   sol_current_mA?: number;
   sol_power_W?: number;
+  soil_moisture?: number;
+  soil_moisture_1?: number;
+  soil_moisture_2?: number;
+  soil_moisture_3?: number;
+  soil_adc_1?: number;
+  soil_adc_2?: number;
+  soil_adc_3?: number;
   signature?: string;
 }
 
@@ -144,10 +151,24 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
 
     // Normalize humidity field (handle both humidity_% and humidity_)
     const normalizedData: any = { ...data };
-    if (data['humidity_%'] !== undefined && !data.humidity_) {
+    if (data['humidity_%'] !== undefined && data.humidity_ === undefined) {
       normalizedData.humidity_ = data['humidity_%'];
       delete normalizedData['humidity_%'];
       console.log('✓ Normalized humidity_% to humidity_');
+    }
+
+    // Compute average soil_moisture if individual soil sensors are sent without average
+    if (normalizedData.soil_moisture === undefined) {
+      const soilReadings = [
+        normalizedData.soil_moisture_1,
+        normalizedData.soil_moisture_2,
+        normalizedData.soil_moisture_3,
+      ].filter((v): v is number => typeof v === 'number' && !isNaN(v));
+
+      if (soilReadings.length > 0) {
+        const avg = soilReadings.reduce((sum, v) => sum + v, 0) / soilReadings.length;
+        normalizedData.soil_moisture = Math.round(avg * 10) / 10;
+      }
     }
 
     // Tambah timestamp server - keep original timestamp from ESP32
@@ -161,6 +182,10 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
     console.log('📊 Sensor values:', {
       temperature: sensorRecord.temperature_C,
       humidity: sensorRecord.humidity_,
+      soil_moisture: sensorRecord.soil_moisture,
+      soil_moisture_1: sensorRecord.soil_moisture_1,
+      soil_moisture_2: sensorRecord.soil_moisture_2,
+      soil_moisture_3: sensorRecord.soil_moisture_3,
       wind_ms: sensorRecord.wind_m_s,
       wind_kmh: sensorRecord.wind_kmh,
       rain: sensorRecord.rainrate_mm_h,
@@ -174,6 +199,18 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
     const sensorDataRef = ref(db, 'sensor_data');
     const newDataRef = await push(sensorDataRef, sensorRecord);
 
+    // Ambil remote config jika ada (untuk sinkronisasi kalibrasi ESP32 jarak jauh)
+    let remoteConfig: any = undefined;
+    try {
+      const safeKey = data.device_id.replace(/[.#$/[\]]/g, '_');
+      const cfgSnap = await get(ref(db, `greenhouse_config/${safeKey}`));
+      if (cfgSnap.exists()) {
+        remoteConfig = cfgSnap.val();
+      }
+    } catch (cfgErr) {
+      console.warn('Could not fetch greenhouse_config:', cfgErr);
+    }
+
     console.log('✅ Data saved successfully:', {
       id: newDataRef.key,
       device_id: data.device_id
@@ -184,7 +221,8 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
       id: newDataRef.key,
       message: 'Data saved successfully',
       device_id: data.device_id,
-      received_at: sensorRecord.received_at
+      received_at: sensorRecord.received_at,
+      ...(remoteConfig ? { config: remoteConfig } : {})
     });
 
   } catch (error: any) {

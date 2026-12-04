@@ -1,0 +1,116 @@
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { db } from '../../../lib/firebase';
+import { ref, get, set } from 'firebase/database';
+
+export interface CloudGreenhouseConfig {
+  device_id: string;
+  send_interval_ms: number;
+  dry_1: number;
+  wet_1: number;
+  dry_2: number;
+  wet_2: number;
+  dry_3: number;
+  wet_3: number;
+  soil_dry_min: number;
+  soil_wet_max: number;
+  temp_max: number;
+  humidity_max: number;
+  label_1: string;
+  label_2: string;
+  label_3: string;
+  version: number;
+  updated_at: string;
+}
+
+export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhouseConfig {
+  return {
+    device_id: deviceId,
+    send_interval_ms: 15000,
+    dry_1: 3200,
+    wet_1: 1200,
+    dry_2: 3200,
+    wet_2: 1200,
+    dry_3: 3200,
+    wet_3: 1200,
+    soil_dry_min: 30,
+    soil_wet_max: 75,
+    temp_max: 35,
+    humidity_max: 85,
+    label_1: 'Soil Sensor 1 (Pin 32)',
+    label_2: 'Soil Sensor 2 (Pin 33)',
+    label_3: 'Soil Sensor 3 (Pin 34)',
+    version: 1,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+function clamp(val: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(val);
+  if (isNaN(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (!db) {
+    return res.status(503).json({
+      success: false,
+      error: 'Firebase not configured',
+    });
+  }
+
+  const queryDevice = Array.isArray(req.query.device_id)
+    ? req.query.device_id[0]
+    : req.query.device_id;
+  const deviceId = (req.body?.device_id || queryDevice || 'ESP32-GH-001').toString().trim();
+  const safeKey = deviceId.replace(/[.#$/[\]]/g, '_');
+  const configRef = ref(db, `greenhouse_config/${safeKey}`);
+
+  if (req.method === 'GET') {
+    try {
+      const snap = await get(configRef);
+      const defaults = getDefaultCloudConfig(deviceId);
+      const config = snap.exists() ? { ...defaults, ...snap.val() } : defaults;
+      return res.status(200).json({ success: true, config });
+    } catch (error: any) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
+  if (req.method === 'POST' || req.method === 'PUT') {
+    try {
+      const snap = await get(configRef);
+      const current: CloudGreenhouseConfig = snap.exists()
+        ? { ...getDefaultCloudConfig(deviceId), ...snap.val() }
+        : getDefaultCloudConfig(deviceId);
+
+      const b = req.body || {};
+      const next: CloudGreenhouseConfig = {
+        device_id: deviceId,
+        send_interval_ms: clamp(b.send_interval_ms, 5000, 300000, current.send_interval_ms),
+        dry_1: clamp(b.dry_1, 0, 4095, current.dry_1),
+        wet_1: clamp(b.wet_1, 0, 4095, current.wet_1),
+        dry_2: clamp(b.dry_2, 0, 4095, current.dry_2),
+        wet_2: clamp(b.wet_2, 0, 4095, current.wet_2),
+        dry_3: clamp(b.dry_3, 0, 4095, current.dry_3),
+        wet_3: clamp(b.wet_3, 0, 4095, current.wet_3),
+        soil_dry_min: clamp(b.soil_dry_min, 0, 100, current.soil_dry_min),
+        soil_wet_max: clamp(b.soil_wet_max, 0, 100, current.soil_wet_max),
+        temp_max: clamp(b.temp_max, 0, 80, current.temp_max),
+        humidity_max: clamp(b.humidity_max, 0, 100, current.humidity_max),
+        label_1: typeof b.label_1 === 'string' && b.label_1.trim() ? b.label_1.trim() : current.label_1,
+        label_2: typeof b.label_2 === 'string' && b.label_2.trim() ? b.label_2.trim() : current.label_2,
+        label_3: typeof b.label_3 === 'string' && b.label_3.trim() ? b.label_3.trim() : current.label_3,
+        version: (current.version || 0) + 1,
+        updated_at: new Date().toISOString(),
+      };
+
+      await set(configRef, next);
+      return res.status(200).json({ success: true, config: next });
+    } catch (error: any) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
+  res.setHeader('Allow', ['GET', 'POST', 'PUT']);
+  return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+}
