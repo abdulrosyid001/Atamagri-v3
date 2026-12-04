@@ -74,7 +74,10 @@ export class AIRecommendationEngine {
         Sensor Data:
         - Temperature: ${sensorData.temperature || sensorData.temperature_C || 'N/A'}°C
         - Humidity: ${sensorData.humidity || sensorData.humidity_ || 'N/A'}%
-        - Soil Moisture: ${sensorData.soil_moisture || 'N/A'}%
+        - Soil Moisture (Avg): ${sensorData.soil_moisture ?? 'N/A'}%
+        - Soil Moisture 1 (Pin 32): ${sensorData.soil_moisture_1 ?? 'N/A'}%
+        - Soil Moisture 2 (Pin 33): ${sensorData.soil_moisture_2 ?? 'N/A'}%
+        - Soil Moisture 3 (Pin 34): ${sensorData.soil_moisture_3 ?? 'N/A'}%
         - pH Level: ${sensorData.ph || 'N/A'}
         - Nitrogen: ${sensorData.nitrogen || 'N/A'} ppm
         - Phosphorus: ${sensorData.phosphorus || 'N/A'} ppm
@@ -233,9 +236,16 @@ export class AIRecommendationEngine {
   }
 
   private analyzeIrrigation(data: any): AIRecommendation | null {
-    const soilMoisture = data.soil_moisture || 0;
-    const temperature = data.temperature || data.temperature_C || 0;
-    const humidity = data.humidity || data.humidity_ || 0;
+    const soilReadings = [data.soil_moisture_1, data.soil_moisture_2, data.soil_moisture_3].filter(
+      (v: any): v is number => typeof v === 'number' && !isNaN(v)
+    );
+    const soilMoisture =
+      data.soil_moisture ??
+      (soilReadings.length > 0
+        ? soilReadings.reduce((a, b) => a + b, 0) / soilReadings.length
+        : undefined);
+
+    if (soilMoisture === undefined) return null;
 
     if (soilMoisture < 30) {
       return {

@@ -72,24 +72,9 @@ const SensorDetailModal: React.FC<SensorDetailModalProps> = ({
 
   const generatePredictions = () => {
     // Calculate average, min, max from historical data
-    const values = sensorData.map(d => {
-      switch (sensorType) {
-        case 'temperature':
-          return d.temperature_C || d.temperature || 0;
-        case 'humidity':
-          return d.humidity_ || d.humidity || 0;
-        case 'wind':
-          return d.wind_kmh || 0;
-        case 'rain':
-          return d.rainrate_mm_h || d.rainfall || 0;
-        case 'light':
-          return d.light_lux || 0;
-        case 'solar':
-          return d.sol_power_W || 0;
-        default:
-          return 0;
-      }
-    });
+    const values = sensorData.map(d => getSensorValue(d, sensorType));
+
+    if (values.length === 0) return;
 
     const avg = values.reduce((a, b) => a + b, 0) / values.length;
     const max = Math.max(...values);
@@ -194,9 +179,22 @@ const SensorDetailModal: React.FC<SensorDetailModalProps> = ({
   const getSensorValue = (data: any, type: string) => {
     switch (type) {
       case 'temperature':
-        return data.temperature_C || data.temperature || 0;
+        return data.temperature_C ?? data.temperature ?? 0;
       case 'humidity':
-        return data.humidity_ || data.humidity || 0;
+        return data.humidity_ ?? data.humidity ?? 0;
+      case 'soil_moisture_1':
+        return data.soil_moisture_1 ?? 0;
+      case 'soil_moisture_2':
+        return data.soil_moisture_2 ?? 0;
+      case 'soil_moisture_3':
+        return data.soil_moisture_3 ?? 0;
+      case 'soil_moisture': {
+        if (data.soil_moisture != null) return data.soil_moisture;
+        const vals = [data.soil_moisture_1, data.soil_moisture_2, data.soil_moisture_3].filter(
+          (v: any) => typeof v === 'number' && !isNaN(v)
+        );
+        return vals.length > 0 ? Math.round((vals.reduce((a: number, b: number) => a + b, 0) / vals.length) * 10) / 10 : 0;
+      }
       case 'wind':
         return data.wind_kmh || 0;
       case 'rain':
@@ -290,6 +288,10 @@ const SensorDetailModal: React.FC<SensorDetailModalProps> = ({
     switch (sensorType) {
       case 'temperature': return '#ef4444'; // red
       case 'humidity': return '#3b82f6'; // blue
+      case 'soil_moisture_1': return '#10b981'; // emerald
+      case 'soil_moisture_2': return '#16a34a'; // green
+      case 'soil_moisture_3': return '#0d9488'; // teal
+      case 'soil_moisture': return '#84cc16'; // lime
       case 'wind': return '#6b7280'; // gray
       case 'rain': return '#06b6d4'; // cyan
       case 'light': return '#eab308'; // yellow

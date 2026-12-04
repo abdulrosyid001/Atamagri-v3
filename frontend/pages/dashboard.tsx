@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Home, Plane, Settings, LogOut, Shield, Plus, CloudRain, Wind, Sun, Thermometer, Droplets, Battery, Activity, RefreshCw, MapPin, Wifi, WifiOff, Edit2, Trash2, Save, X, User, Mail, Phone, Lock, CheckCircle, AlertCircle, Menu, Zap, Gauge, ArrowLeft, Eye, Filter, Search } from 'lucide-react';
+import { Home, Plane, Settings, LogOut, Shield, Plus, Thermometer, Droplets, Sprout, RefreshCw, MapPin, Wifi, WifiOff, Edit2, Trash2, Save, X, User, Mail, CheckCircle, AlertCircle, Menu, ArrowLeft, Eye, Search } from 'lucide-react';
 import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
@@ -48,6 +48,12 @@ interface SensorData {
   ph?: number;
   rainfall?: number;
   soil_moisture?: number;
+  soil_moisture_1?: number;
+  soil_moisture_2?: number;
+  soil_moisture_3?: number;
+  soil_adc_1?: number;
+  soil_adc_2?: number;
+  soil_adc_3?: number;
   received_at?: string;
 }
 
@@ -333,18 +339,33 @@ export default function Dashboard() {
     }
   };
 
+  const computeSoilAverage = (data: SensorData): number | undefined => {
+    if (data.soil_moisture != null) return data.soil_moisture;
+    const readings = [data.soil_moisture_1, data.soil_moisture_2, data.soil_moisture_3].filter(
+      (v): v is number => typeof v === 'number' && !isNaN(v)
+    );
+    if (readings.length === 0) return undefined;
+    return Math.round((readings.reduce((sum, v) => sum + v, 0) / readings.length) * 10) / 10;
+  };
+
+  const getSoilStatus = (moisture?: number) => {
+    if (moisture == null) return { label: 'No data', color: 'text-gray-500' };
+    if (moisture < 30) return { label: 'Dry • Needs watering', color: 'text-red-600' };
+    if (moisture > 75) return { label: 'Wet', color: 'text-blue-600' };
+    return { label: 'Optimal', color: 'text-green-600' };
+  };
+
   const isValidSensorData = (data: SensorData): boolean => {
     // Validate sensor ranges to filter out unrealistic values
-    const temp = data.temperature_C ?? data.temperature ?? 0;
-    const humidity = data.humidity_ ?? data.humidity ?? 0;
-    const wind = data.wind_m_s ?? 0;
-    const rain = data.rainrate_mm_h ?? data.rainfall ?? 0;
+    const temp = data.temperature_C ?? data.temperature;
+    const humidity = data.humidity_ ?? data.humidity;
+    const soilValues = [data.soil_moisture, data.soil_moisture_1, data.soil_moisture_2, data.soil_moisture_3];
 
-    // Check for realistic ranges
-    if (temp < -50 || temp > 60) return false; // Realistic temperature range
-    if (humidity < 0 || humidity > 100) return false; // Humidity percentage
-    if (wind < 0 || wind > 50) return false; // Wind speed m/s (50 m/s = 180 km/h is extreme)
-    if (rain < 0 || rain > 300) return false; // Rain rate mm/h (300 is extreme)
+    if (temp != null && (temp < -50 || temp > 60)) return false;
+    if (humidity != null && (humidity < 0 || humidity > 100)) return false;
+    for (const s of soilValues) {
+      if (s != null && (s < 0 || s > 100)) return false;
+    }
 
     return true;
   };
@@ -361,15 +382,15 @@ export default function Dashboard() {
     if (data) {
       return {
         ...data,
-        temperature_C: data.temperature_C ?? data.temperature ?? 0,
-        humidity_: data.humidity_ ?? data.humidity ?? 0,
-        wind_m_s: data.wind_m_s ?? 0,
-        wind_kmh: data.wind_kmh ?? 0,
-        rainrate_mm_h: data.rainrate_mm_h ?? data.rainfall ?? 0,
-        light_lux: data.light_lux ?? 0,
-        sol_voltage_V: data.sol_voltage_V ?? 0,
-        sol_current_mA: data.sol_current_mA ?? 0,
-        sol_power_W: data.sol_power_W ?? 0
+        temperature_C: data.temperature_C ?? data.temperature,
+        humidity_: data.humidity_ ?? data.humidity,
+        soil_moisture_1: data.soil_moisture_1,
+        soil_moisture_2: data.soil_moisture_2,
+        soil_moisture_3: data.soil_moisture_3,
+        soil_moisture: computeSoilAverage(data),
+        soil_adc_1: data.soil_adc_1,
+        soil_adc_2: data.soil_adc_2,
+        soil_adc_3: data.soil_adc_3
       };
     }
     return data;
@@ -414,15 +435,12 @@ export default function Dashboard() {
 
         return {
           time,
-          temperature: d.temperature_C,
-          humidity: d.humidity_,
-          wind_kmh: d.wind_kmh,
-          wind_ms: d.wind_m_s,
-          rain: d.rainrate_mm_h,
-          light: d.light_lux,
-          voltage: d.sol_voltage_V,
-          current: d.sol_current_mA,
-          power: d.sol_power_W
+          temperature: d.temperature_C ?? d.temperature,
+          humidity: d.humidity_ ?? d.humidity,
+          soil1: d.soil_moisture_1,
+          soil2: d.soil_moisture_2,
+          soil3: d.soil_moisture_3,
+          soilAvg: computeSoilAverage(d)
         };
       });
   };
@@ -488,7 +506,7 @@ export default function Dashboard() {
           <div className="space-y-6">
             <div className="bg-white rounded-xl shadow-lg p-4 md:p-6">
               <div className="flex justify-between items-center mb-4">
-                <h2 className="text-xl md:text-2xl font-bold text-gray-800">Farm Overview</h2>
+                <h2 className="text-xl md:text-2xl font-bold text-gray-800">Greenhouse Overview</h2>
                 <Button
                   onClick={handleRefresh}
                   disabled={refreshing}
@@ -553,32 +571,32 @@ export default function Dashboard() {
                 </Card>
               </div>
 
-              {/* Weather Sensors */}
+              {/* Air Conditions (DHT22) */}
               <div className="mb-6">
-                <h3 className="text-lg font-semibold text-gray-700 mb-3">Weather Conditions</h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <h3 className="text-lg font-semibold text-gray-700 mb-3">Air Conditions (DHT22)</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <Card
                     className="cursor-pointer hover:shadow-lg transition-shadow relative group"
                     onClick={() => setSelectedSensor({
                       type: 'temperature',
-                      title: 'Temperature',
+                      title: 'Air Temperature',
                       unit: '°C',
                       icon: <Thermometer className="w-5 h-5 text-red-500" />,
-                      value: latestData?.temperature_C?.toFixed(1) || '--'
+                      value: latestData?.temperature_C != null ? latestData.temperature_C.toFixed(1) : '--'
                     })}
                   >
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Temperature
+                        Air Temperature
                         <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
                         <Thermometer className="w-5 h-5 text-red-500" />
-                        {latestData?.temperature_C?.toFixed(1) || '--'}°C
+                        {latestData?.temperature_C != null ? latestData.temperature_C.toFixed(1) : '--'}°C
                       </div>
-                      <p className="text-xs text-gray-500">Current reading • Click for details</p>
+                      <p className="text-xs text-gray-500">DHT22 • Click for details</p>
                     </CardContent>
                   </Card>
 
@@ -586,190 +604,151 @@ export default function Dashboard() {
                     className="cursor-pointer hover:shadow-lg transition-shadow relative group"
                     onClick={() => setSelectedSensor({
                       type: 'humidity',
-                      title: 'Humidity',
+                      title: 'Air Humidity',
                       unit: '%',
                       icon: <Droplets className="w-5 h-5 text-blue-500" />,
-                      value: latestData?.humidity_?.toFixed(0) || '--'
+                      value: latestData?.humidity_ != null ? latestData.humidity_.toFixed(1) : '--'
                     })}
                   >
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Humidity
+                        Air Humidity
                         <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
                         <Droplets className="w-5 h-5 text-blue-500" />
-                        {latestData?.humidity_?.toFixed(0) || '--'}%
+                        {latestData?.humidity_ != null ? latestData.humidity_.toFixed(1) : '--'}%
                       </div>
-                      <p className="text-xs text-gray-500">Relative humidity • Click for details</p>
-                    </CardContent>
-                  </Card>
-
-                  <Card
-                    className="cursor-pointer hover:shadow-lg transition-shadow relative group"
-                    onClick={() => setSelectedSensor({
-                      type: 'wind',
-                      title: 'Wind Speed',
-                      unit: 'm/s',
-                      icon: <Wind className="w-5 h-5 text-gray-500" />,
-                      value: latestData?.wind_m_s?.toFixed(1) || '--'
-                    })}
-                  >
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Wind Speed
-                        <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent>
-                      <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                        <Wind className="w-5 h-5 text-gray-500" />
-                        {latestData?.wind_m_s?.toFixed(1) || '--'} m/s
-                      </div>
-                      <p className="text-xs text-gray-500">Anemometer Digital</p>
-                    </CardContent>
-                  </Card>
-
-                  <Card
-                    className="cursor-pointer hover:shadow-lg transition-shadow relative group"
-                    onClick={() => setSelectedSensor({
-                      type: 'rain',
-                      title: 'Rainfall',
-                      unit: 'mm',
-                      icon: <CloudRain className="w-5 h-5 text-blue-600" />,
-                      value: latestData?.rainrate_mm_h?.toFixed(1) || '--'
-                    })}
-                  >
-                    <CardHeader className="pb-2">
-                      <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Rainfall
-                        <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
-                      </CardTitle>
-                    </CardHeader>
-                    <CardContent>
-                      <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                        <CloudRain className="w-5 h-5 text-blue-600" />
-                        {latestData?.rainrate_mm_h?.toFixed(1) || '--'} mm
-                      </div>
-                      <p className="text-xs text-gray-500">Per tip • Click for details</p>
+                      <p className="text-xs text-gray-500">Relative humidity (DHT22) • Click for details</p>
                     </CardContent>
                   </Card>
                 </div>
               </div>
 
-              {/* Solar & Light Sensors */}
+              {/* Soil Moisture Sensors */}
               <div className="mb-6">
-                <h3 className="text-lg font-semibold text-gray-700 mb-3">Solar & Light Monitoring</h3>
+                <h3 className="text-lg font-semibold text-gray-700 mb-3">Soil Moisture Monitoring</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <Card
                     className="cursor-pointer hover:shadow-lg transition-shadow relative group"
                     onClick={() => setSelectedSensor({
-                      type: 'light',
-                      title: 'Light Intensity',
-                      unit: 'Lux',
-                      icon: <Sun className="w-5 h-5 text-yellow-500" />,
-                      value: latestData?.light_lux?.toFixed(0) || '--'
+                      type: 'soil_moisture_1',
+                      title: 'Soil Moisture 1',
+                      unit: '%',
+                      icon: <Sprout className="w-5 h-5 text-emerald-600" />,
+                      value: latestData?.soil_moisture_1 != null ? latestData.soil_moisture_1.toFixed(0) : '--'
                     })}
                   >
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Light Intensity
+                        Soil Sensor 1 (Pin 32)
                         <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                        <Sun className="w-5 h-5 text-yellow-500" />
-                        {latestData?.light_lux?.toFixed(0) || '--'}
+                        <Sprout className="w-5 h-5 text-emerald-600" />
+                        {latestData?.soil_moisture_1 != null ? `${latestData.soil_moisture_1.toFixed(0)}%` : '--'}
                       </div>
-                      <p className="text-xs text-gray-500">Lux • Click for details</p>
+                      <p className={`text-xs ${getSoilStatus(latestData?.soil_moisture_1).color}`}>
+                        {getSoilStatus(latestData?.soil_moisture_1).label}
+                        {latestData?.soil_adc_1 != null ? ` • ADC ${latestData.soil_adc_1}` : ''}
+                      </p>
                     </CardContent>
                   </Card>
 
                   <Card
                     className="cursor-pointer hover:shadow-lg transition-shadow relative group"
                     onClick={() => setSelectedSensor({
-                      type: 'voltage',
-                      title: 'Solar Voltage',
-                      unit: 'V',
-                      icon: <Battery className="w-5 h-5 text-green-500" />,
-                      value: latestData?.sol_voltage_V?.toFixed(1) || '--'
+                      type: 'soil_moisture_2',
+                      title: 'Soil Moisture 2',
+                      unit: '%',
+                      icon: <Sprout className="w-5 h-5 text-green-600" />,
+                      value: latestData?.soil_moisture_2 != null ? latestData.soil_moisture_2.toFixed(0) : '--'
                     })}
                   >
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Solar Voltage
+                        Soil Sensor 2 (Pin 33)
                         <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                        <Battery className="w-5 h-5 text-green-500" />
-                        {latestData?.sol_voltage_V?.toFixed(1) || '--'} V
+                        <Sprout className="w-5 h-5 text-green-600" />
+                        {latestData?.soil_moisture_2 != null ? `${latestData.soil_moisture_2.toFixed(0)}%` : '--'}
                       </div>
-                      <p className="text-xs text-gray-500">Panel voltage • Click for details</p>
+                      <p className={`text-xs ${getSoilStatus(latestData?.soil_moisture_2).color}`}>
+                        {getSoilStatus(latestData?.soil_moisture_2).label}
+                        {latestData?.soil_adc_2 != null ? ` • ADC ${latestData.soil_adc_2}` : ''}
+                      </p>
                     </CardContent>
                   </Card>
 
                   <Card
                     className="cursor-pointer hover:shadow-lg transition-shadow relative group"
                     onClick={() => setSelectedSensor({
-                      type: 'current',
-                      title: 'Solar Current',
-                      unit: 'mA',
-                      icon: <Gauge className="w-5 h-5 text-orange-500" />,
-                      value: latestData?.sol_current_mA?.toFixed(0) || '--'
+                      type: 'soil_moisture_3',
+                      title: 'Soil Moisture 3',
+                      unit: '%',
+                      icon: <Sprout className="w-5 h-5 text-teal-600" />,
+                      value: latestData?.soil_moisture_3 != null ? latestData.soil_moisture_3.toFixed(0) : '--'
                     })}
                   >
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Solar Current
+                        Soil Sensor 3 (Pin 34)
                         <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                        <Gauge className="w-5 h-5 text-orange-500" />
-                        {latestData?.sol_current_mA?.toFixed(0) || '--'} mA
+                        <Sprout className="w-5 h-5 text-teal-600" />
+                        {latestData?.soil_moisture_3 != null ? `${latestData.soil_moisture_3.toFixed(0)}%` : '--'}
                       </div>
-                      <p className="text-xs text-gray-500">Current flow • Click for details</p>
+                      <p className={`text-xs ${getSoilStatus(latestData?.soil_moisture_3).color}`}>
+                        {getSoilStatus(latestData?.soil_moisture_3).label}
+                        {latestData?.soil_adc_3 != null ? ` • ADC ${latestData.soil_adc_3}` : ''}
+                      </p>
                     </CardContent>
                   </Card>
 
                   <Card
                     className="cursor-pointer hover:shadow-lg transition-shadow relative group"
                     onClick={() => setSelectedSensor({
-                      type: 'solar',
-                      title: 'Solar Power',
-                      unit: 'W',
-                      icon: <Zap className="w-5 h-5 text-purple-500" />,
-                      value: latestData?.sol_power_W?.toFixed(2) || '--'
+                      type: 'soil_moisture',
+                      title: 'Average Soil Moisture',
+                      unit: '%',
+                      icon: <Droplets className="w-5 h-5 text-emerald-500" />,
+                      value: latestData?.soil_moisture != null ? latestData.soil_moisture.toFixed(1) : '--'
                     })}
                   >
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-medium text-gray-600 flex items-center justify-between">
-                        Solar Power
+                        Average Soil Moisture
                         <Eye className="w-4 h-4 text-gray-400 group-hover:text-gray-600" />
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                        <Zap className="w-5 h-5 text-purple-500" />
-                        {latestData?.sol_power_W?.toFixed(2) || '--'} W
+                        <Droplets className="w-5 h-5 text-emerald-500" />
+                        {latestData?.soil_moisture != null ? `${latestData.soil_moisture.toFixed(1)}%` : '--'}
                       </div>
-                      <p className="text-xs text-gray-500">Power generation • Click for details</p>
+                      <p className={`text-xs ${getSoilStatus(latestData?.soil_moisture).color}`}>
+                        {getSoilStatus(latestData?.soil_moisture).label} • Click for details
+                      </p>
                     </CardContent>
                   </Card>
                 </div>
               </div>
 
-              {/* Weather Charts */}
+              {/* Greenhouse Charts */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-6">
                 <Card>
                   <CardHeader>
-                    <CardTitle>Weather Trends (24 Hours)</CardTitle>
+                    <CardTitle>Air Temperature &amp; Humidity (24 Hours)</CardTitle>
                   </CardHeader>
                   <CardContent>
                     <ResponsiveContainer width="100%" height={300}>
@@ -781,7 +760,6 @@ export default function Dashboard() {
                         <Legend />
                         <Line type="monotone" dataKey="temperature" stroke="#ef4444" name="Temperature (°C)" strokeWidth={2} />
                         <Line type="monotone" dataKey="humidity" stroke="#3b82f6" name="Humidity (%)" strokeWidth={2} />
-                        <Line type="monotone" dataKey="rain" stroke="#06b6d4" name="Rainfall (mm)" strokeWidth={2} />
                       </LineChart>
                     </ResponsiveContainer>
                   </CardContent>
@@ -789,57 +767,20 @@ export default function Dashboard() {
 
                 <Card>
                   <CardHeader>
-                    <CardTitle>Wind Monitoring (24 Hours)</CardTitle>
+                    <CardTitle>Soil Moisture Sensors (24 Hours)</CardTitle>
                   </CardHeader>
                   <CardContent>
                     <ResponsiveContainer width="100%" height={300}>
                       <LineChart data={chartData}>
                         <CartesianGrid strokeDasharray="3 3" />
                         <XAxis dataKey="time" />
-                        <YAxis />
+                        <YAxis domain={[0, 100]} />
                         <Tooltip />
                         <Legend />
-                        <Line type="monotone" dataKey="wind_kmh" stroke="#8b5cf6" name="Wind (km/h)" strokeWidth={2} />
-                        <Line type="monotone" dataKey="wind_ms" stroke="#10b981" name="Wind (m/s)" strokeWidth={2} />
-                      </LineChart>
-                    </ResponsiveContainer>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Solar Power Generation (24 Hours)</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <ResponsiveContainer width="100%" height={300}>
-                      <LineChart data={chartData}>
-                        <CartesianGrid strokeDasharray="3 3" />
-                        <XAxis dataKey="time" />
-                        <YAxis yAxisId="left" />
-                        <YAxis yAxisId="right" orientation="right" />
-                        <Tooltip />
-                        <Legend />
-                        <Line yAxisId="left" type="monotone" dataKey="power" stroke="#a855f7" name="Power (W)" strokeWidth={2} />
-                        <Line yAxisId="left" type="monotone" dataKey="voltage" stroke="#22c55e" name="Voltage (V)" strokeWidth={2} />
-                        <Line yAxisId="right" type="monotone" dataKey="current" stroke="#f97316" name="Current (mA)" strokeWidth={2} />
-                      </LineChart>
-                    </ResponsiveContainer>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Light Intensity (24 Hours)</CardTitle>
-                  </CardHeader>
-                  <CardContent>
-                    <ResponsiveContainer width="100%" height={300}>
-                      <LineChart data={chartData}>
-                        <CartesianGrid strokeDasharray="3 3" />
-                        <XAxis dataKey="time" />
-                        <YAxis />
-                        <Tooltip />
-                        <Legend />
-                        <Line type="monotone" dataKey="light" stroke="#fbbf24" name="Light (Lux)" strokeWidth={2} />
+                        <Line type="monotone" dataKey="soil1" stroke="#10b981" name="Soil 1 (%)" strokeWidth={2} />
+                        <Line type="monotone" dataKey="soil2" stroke="#16a34a" name="Soil 2 (%)" strokeWidth={2} />
+                        <Line type="monotone" dataKey="soil3" stroke="#0d9488" name="Soil 3 (%)" strokeWidth={2} />
+                        <Line type="monotone" dataKey="soilAvg" stroke="#84cc16" name="Average (%)" strokeWidth={2} strokeDasharray="5 5" />
                       </LineChart>
                     </ResponsiveContainer>
                   </CardContent>
@@ -935,17 +876,19 @@ export default function Dashboard() {
                           <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Timestamp</th>
                           <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Temp</th>
                           <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Humidity</th>
-                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Wind</th>
-                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Rain</th>
-                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Light</th>
-                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Solar</th>
+                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Soil 1</th>
+                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Soil 2</th>
+                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Soil 3</th>
+                          <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Soil Avg</th>
                         </tr>
                       </thead>
                       <tbody className="bg-white divide-y divide-gray-200">
                         {sensorData
                           .filter(data => selectedDevice === 'all' || data.device_id === selectedDevice)
                           .slice(0, 10)
-                          .map((data, index) => (
+                          .map((data, index) => {
+                            const soilAvg = computeSoilAverage(data);
+                            return (
                           <tr key={data.id || `sensor-${index}-${data.timestamp}`} className="hover:bg-gray-50">
                             <td className="px-3 py-2 whitespace-nowrap text-sm font-medium text-gray-900">
                               {data.device_id}
@@ -976,25 +919,26 @@ export default function Dashboard() {
                               })()}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">
-                              {data.temperature_C != null ? `${data.temperature_C.toFixed(1)}°C` : '--'}
+                              {(data.temperature_C ?? data.temperature) != null ? `${(data.temperature_C ?? data.temperature)!.toFixed(1)}°C` : '--'}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">
-                              {data.humidity_ != null ? `${data.humidity_.toFixed(0)}%` : '--'}
+                              {(data.humidity_ ?? data.humidity) != null ? `${(data.humidity_ ?? data.humidity)!.toFixed(1)}%` : '--'}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">
-                              {data.wind_m_s != null ? `${data.wind_m_s.toFixed(1)} m/s` : '--'}
+                              {data.soil_moisture_1 != null ? `${data.soil_moisture_1.toFixed(0)}%` : '--'}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">
-                              {data.rainrate_mm_h != null ? `${data.rainrate_mm_h.toFixed(1)} mm` : '--'}
+                              {data.soil_moisture_2 != null ? `${data.soil_moisture_2.toFixed(0)}%` : '--'}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">
-                              {data.light_lux != null ? `${data.light_lux.toFixed(0)} lux` : '--'}
+                              {data.soil_moisture_3 != null ? `${data.soil_moisture_3.toFixed(0)}%` : '--'}
                             </td>
-                            <td className="px-3 py-2 whitespace-nowrap text-sm text-gray-900">
-                              {data.sol_power_W != null ? `${data.sol_power_W.toFixed(2)} W` : '--'}
+                            <td className="px-3 py-2 whitespace-nowrap text-sm font-medium text-emerald-700">
+                              {soilAvg != null ? `${soilAvg.toFixed(1)}%` : '--'}
                             </td>
                           </tr>
-                        ))}
+                            );
+                          })}
                       </tbody>
                     </table>
                     {sensorData.length === 0 && !loading && (
@@ -1276,108 +1220,84 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                {/* Weather Metrics */}
+                {/* Air Metrics (DHT22) */}
                 <div className="mb-4">
-                  <h3 className="text-lg font-semibold text-gray-700 mb-3">Weather Conditions</h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <h3 className="text-lg font-semibold text-gray-700 mb-3">Air Conditions (DHT22)</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <Card>
                       <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Temperature</CardTitle>
+                        <CardTitle className="text-sm">Air Temperature</CardTitle>
                       </CardHeader>
                       <CardContent>
                         <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
                           <Thermometer className="w-5 h-5 text-red-500" />
-                          {stationData?.temperature_C?.toFixed(1) || '--'}°C
+                          {stationData?.temperature_C != null ? stationData.temperature_C.toFixed(1) : '--'}°C
                         </div>
                       </CardContent>
                     </Card>
 
                     <Card>
                       <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Humidity</CardTitle>
+                        <CardTitle className="text-sm">Air Humidity</CardTitle>
                       </CardHeader>
                       <CardContent>
                         <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
                           <Droplets className="w-5 h-5 text-blue-500" />
-                          {stationData?.humidity_?.toFixed(0) || '--'}%
-                        </div>
-                      </CardContent>
-                    </Card>
-
-                    <Card>
-                      <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Wind Speed</CardTitle>
-                      </CardHeader>
-                      <CardContent>
-                        <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                          <Wind className="w-5 h-5 text-gray-500" />
-                          {stationData?.wind_m_s?.toFixed(1) || '--'} m/s
-                        </div>
-                      </CardContent>
-                    </Card>
-
-                    <Card>
-                      <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Rainfall</CardTitle>
-                      </CardHeader>
-                      <CardContent>
-                        <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                          <CloudRain className="w-5 h-5 text-blue-600" />
-                          {stationData?.rainrate_mm_h?.toFixed(1) || '--'} mm
+                          {stationData?.humidity_ != null ? stationData.humidity_.toFixed(1) : '--'}%
                         </div>
                       </CardContent>
                     </Card>
                   </div>
                 </div>
 
-                {/* Solar & Light Metrics */}
+                {/* Soil Moisture Metrics */}
                 <div className="mb-6">
-                  <h3 className="text-lg font-semibold text-gray-700 mb-3">Solar & Light Monitoring</h3>
+                  <h3 className="text-lg font-semibold text-gray-700 mb-3">Soil Moisture Monitoring</h3>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                     <Card>
                       <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Light Intensity</CardTitle>
+                        <CardTitle className="text-sm">Soil Sensor 1</CardTitle>
                       </CardHeader>
                       <CardContent>
                         <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                          <Sun className="w-5 h-5 text-yellow-500" />
-                          {stationData?.light_lux?.toFixed(0) || '--'} Lux
+                          <Sprout className="w-5 h-5 text-emerald-600" />
+                          {stationData?.soil_moisture_1 != null ? `${stationData.soil_moisture_1.toFixed(0)}%` : '--'}
                         </div>
                       </CardContent>
                     </Card>
 
                     <Card>
                       <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Solar Voltage</CardTitle>
+                        <CardTitle className="text-sm">Soil Sensor 2</CardTitle>
                       </CardHeader>
                       <CardContent>
                         <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                          <Battery className="w-5 h-5 text-green-500" />
-                          {stationData?.sol_voltage_V?.toFixed(1) || '--'} V
+                          <Sprout className="w-5 h-5 text-green-600" />
+                          {stationData?.soil_moisture_2 != null ? `${stationData.soil_moisture_2.toFixed(0)}%` : '--'}
                         </div>
                       </CardContent>
                     </Card>
 
                     <Card>
                       <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Solar Current</CardTitle>
+                        <CardTitle className="text-sm">Soil Sensor 3</CardTitle>
                       </CardHeader>
                       <CardContent>
                         <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                          <Gauge className="w-5 h-5 text-orange-500" />
-                          {stationData?.sol_current_mA?.toFixed(0) || '--'} mA
+                          <Sprout className="w-5 h-5 text-teal-600" />
+                          {stationData?.soil_moisture_3 != null ? `${stationData.soil_moisture_3.toFixed(0)}%` : '--'}
                         </div>
                       </CardContent>
                     </Card>
 
                     <Card>
                       <CardHeader className="pb-2">
-                        <CardTitle className="text-sm">Solar Power</CardTitle>
+                        <CardTitle className="text-sm">Average Soil Moisture</CardTitle>
                       </CardHeader>
                       <CardContent>
                         <div className="text-xl md:text-2xl font-bold flex items-center gap-2">
-                          <Zap className="w-5 h-5 text-purple-500" />
-                          {stationData?.sol_power_W?.toFixed(2) || '--'} W
+                          <Droplets className="w-5 h-5 text-emerald-500" />
+                          {stationData?.soil_moisture != null ? `${stationData.soil_moisture.toFixed(1)}%` : '--'}
                         </div>
                       </CardContent>
                     </Card>
@@ -1388,7 +1308,7 @@ export default function Dashboard() {
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                   <Card>
                     <CardHeader>
-                      <CardTitle>Weather Trends</CardTitle>
+                      <CardTitle>Air Temperature &amp; Humidity</CardTitle>
                     </CardHeader>
                     <CardContent>
                       <ResponsiveContainer width="100%" height={300}>
@@ -1407,20 +1327,20 @@ export default function Dashboard() {
 
                   <Card>
                     <CardHeader>
-                      <CardTitle>Solar Power Generation</CardTitle>
+                      <CardTitle>Soil Moisture Sensors</CardTitle>
                     </CardHeader>
                     <CardContent>
                       <ResponsiveContainer width="100%" height={300}>
                         <LineChart data={stationChartData}>
                           <CartesianGrid strokeDasharray="3 3" />
                           <XAxis dataKey="time" />
-                          <YAxis yAxisId="left" />
-                          <YAxis yAxisId="right" orientation="right" />
+                          <YAxis domain={[0, 100]} />
                           <Tooltip />
                           <Legend />
-                          <Line yAxisId="left" type="monotone" dataKey="power" stroke="#a855f7" name="Power (W)" strokeWidth={2} />
-                          <Line yAxisId="left" type="monotone" dataKey="voltage" stroke="#22c55e" name="Voltage (V)" strokeWidth={2} />
-                          <Line yAxisId="right" type="monotone" dataKey="light" stroke="#fbbf24" name="Light (Lux)" strokeWidth={2} />
+                          <Line type="monotone" dataKey="soil1" stroke="#10b981" name="Soil 1 (%)" strokeWidth={2} />
+                          <Line type="monotone" dataKey="soil2" stroke="#16a34a" name="Soil 2 (%)" strokeWidth={2} />
+                          <Line type="monotone" dataKey="soil3" stroke="#0d9488" name="Soil 3 (%)" strokeWidth={2} />
+                          <Line type="monotone" dataKey="soilAvg" stroke="#84cc16" name="Average (%)" strokeWidth={2} strokeDasharray="5 5" />
                         </LineChart>
                       </ResponsiveContainer>
                     </CardContent>
@@ -1436,7 +1356,7 @@ export default function Dashboard() {
           return (
             <div className="space-y-6">
               <div className="bg-white rounded-xl shadow-lg p-4 md:p-6">
-                <h2 className="text-xl md:text-2xl font-bold text-gray-800 mb-4 md:mb-6">Add New Weather Station</h2>
+                <h2 className="text-xl md:text-2xl font-bold text-gray-800 mb-4 md:mb-6">Add New Greenhouse Station</h2>
 
                 <div className="max-w-full md:max-w-md space-y-4">
                   <div>
@@ -1539,7 +1459,7 @@ export default function Dashboard() {
               </button>
 
               <div className="mt-3 mb-1">
-                <div className="text-xs font-semibold uppercase tracking-wide text-green-100 mb-2">Stasiun Cuaca</div>
+                <div className="text-xs font-semibold uppercase tracking-wide text-green-100 mb-2">Stasiun Greenhouse</div>
                 {stations.length > 3 && (
                   <div className="px-3 py-1 mb-2">
                     <div className="relative">

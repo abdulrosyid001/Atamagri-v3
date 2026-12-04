@@ -23,13 +23,21 @@ const firebaseConfig = {
   measurementId: process.env.NEXT_PUBLIC_FIREBASE_MEASUREMENT_ID
 };
 
-// Initialize Firebase
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-const auth = getAuth(app);
-const database = getDatabase(app);
+// Check if Firebase is configured (allows local-only pages to run without Firebase env vars)
+const hasFirebaseConfig = !!(
+  firebaseConfig.apiKey &&
+  firebaseConfig.projectId &&
+  firebaseConfig.databaseURL
+);
 
-// Initialize Analytics (only in browser)
-if (typeof window !== 'undefined') {
+const app = hasFirebaseConfig
+  ? (getApps().length === 0 ? initializeApp(firebaseConfig) : getApp())
+  : null;
+const auth = app ? getAuth(app) : null;
+const database = app ? getDatabase(app) : null;
+
+// Initialize Analytics (only in browser when Firebase is configured)
+if (typeof window !== 'undefined' && app) {
   isSupported().then((supported) => {
     if (supported) {
       getAnalytics(app);
@@ -68,6 +76,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const router = useRouter();
 
   useEffect(() => {
+    if (!auth || !database) {
+      setLoading(false);
+      return;
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setUser(user);
 
@@ -131,6 +144,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const signIn = async (email: string, password: string) => {
+    if (!auth) throw new Error('Firebase Auth is not configured');
     try {
       await signInWithEmailAndPassword(auth, email, password);
       router.push('/dashboard');
@@ -141,6 +155,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const signUp = async (email: string, password: string) => {
+    if (!auth) throw new Error('Firebase Auth is not configured');
     try {
       await createUserWithEmailAndPassword(auth, email, password);
       router.push('/dashboard');
@@ -151,6 +166,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const createUser = async (email: string, password: string) => {
+    if (!auth) throw new Error('Firebase Auth is not configured');
     try {
       // Store current user info
       const currentUser = auth.currentUser;
@@ -176,6 +192,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
+    if (!auth) return;
     try {
       await signOut(auth);
       router.push('/login');
