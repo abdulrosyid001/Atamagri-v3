@@ -66,6 +66,8 @@ VERCEL_TEAM_ID=<your-vercel-team-id>
 
 ## Recent Changes
 
+- **2026-12-04** (local, not pushed): ATAMAGRI-GH greenhouse menu — per-greenhouse target crop (`greenhouse/{id}/settings`), actuator commands + log (`/api/iot/greenhouse`), Web Push notifications (`public/sw.js`, `lib/push-*.ts`, VAPID keys in `frontend/.env.local`), AI advisor (`/api/greenhouse/ai-insight`). ESP32 protocol: `GREENHOUSE_DEVICE_PROTOCOL.md`. New DB rules in `firebase-database-rules.json` are not yet published.
+
 - **2026-04-30**: Redacted exposed Vercel token from `DNS_SETUP_COMPLETE.md`. Token and team ID replaced with env-var references. **The old token must be rotated on the Vercel dashboard.**
 - **2026-04-30**: Created `GCP_STARTUP_APPLICATION_REPLY.md` — draft email reply to Google Cloud for Startup application (Nabilla). Answers all 7 verification questions using NIB data.
 - **2026-04-30**: Updated `frontend/pages/about.tsx` to include three sections required by GCP for Startup review: **Business Description** (problem/solution/market), **Team Information** (founder + departments), and **Product Information** (all 5 products with stage badges). Sections have anchor IDs: `#business-description`, `#team-information`, `#product-information`.

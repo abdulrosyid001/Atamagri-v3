@@ -1,6 +1,8 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
 import { ref, push, serverTimestamp, get, query, orderByChild, limitToLast } from 'firebase/database';
+import { isGreenhouseDevice } from '../../../lib/greenhouse';
+import { checkGreenhouseAlerts } from '../../../lib/push-server';
 
 interface SensorData {
   device_id: string;
@@ -178,6 +180,15 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
       id: newDataRef.key,
       device_id: data.device_id
     });
+
+    // ATAMAGRI-GH: kirim notifikasi bila ada sensor di luar rentang ideal tanaman.
+    if (isGreenhouseDevice(data.device_id)) {
+      try {
+        await checkGreenhouseAlerts({ id: newDataRef.key || '', ...sensorRecord, server_timestamp: undefined } as any);
+      } catch (e) {
+        console.error('⚠️ Gagal memeriksa peringatan green house:', e);
+      }
+    }
 
     return res.status(200).json({
       success: true,

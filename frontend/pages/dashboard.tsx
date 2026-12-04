@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Home, Plane, Settings, LogOut, Shield, Plus, CloudRain, Wind, Sun, Thermometer, Droplets, Battery, Activity, RefreshCw, MapPin, Wifi, WifiOff, Edit2, Trash2, Save, X, User, Mail, Phone, Lock, CheckCircle, AlertCircle, Menu, Zap, Gauge, ArrowLeft, Eye, Filter, Search } from 'lucide-react';
+import { Home, Plane, Settings, LogOut, Shield, Plus, CloudRain, Wind, Sun, Thermometer, Droplets, Battery, Activity, RefreshCw, MapPin, Wifi, WifiOff, Edit2, Trash2, Save, X, User, Mail, Phone, Lock, CheckCircle, AlertCircle, Menu, Zap, Gauge, ArrowLeft, Eye, Filter, Search, Sprout } from 'lucide-react';
 import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import DroneControl from '../components/drone-control';
 import AIRecommendationsPanel from '../components/AIRecommendationsPanel';
 import SensorDetailModal from '../components/SensorDetailModal';
+import GreenhouseSection from '../components/greenhouse/GreenhouseSection';
 
 interface Station {
   id: string;
@@ -57,6 +58,11 @@ export default function Dashboard() {
   const [profileComplete, setProfileComplete] = useState(false);
   const [active, setActive] = useState<string>('dashboard');
   const router = useRouter();
+
+  // Tautan dari notifikasi: /dashboard?menu=atamagri-gh
+  useEffect(() => {
+    if (router.query.menu === 'atamagri-gh') setActive('atamagri-gh');
+  }, [router.query.menu]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   // Station management
@@ -430,7 +436,7 @@ export default function Dashboard() {
   const renderContent = () => {
     // Check if profile is complete before allowing access to certain sections
     if (!profileComplete && active !== 'settings') {
-      if (active === 'dashboard' || active === 'drone-control') {
+      if (active === 'dashboard' || active === 'drone-control' || active === 'atamagri-gh') {
         return (
           <div className="flex items-center justify-center min-h-[60vh] p-4">
             <div className="bg-white rounded-xl shadow-lg p-6 md:p-8 max-w-md w-full">
@@ -480,6 +486,14 @@ export default function Dashboard() {
     }
 
     switch(active) {
+      case 'atamagri-gh':
+        return (
+          <GreenhouseSection
+            userDevices={userDevices || []}
+            user={user ? { uid: user.uid, name: user.displayName || user.email || '', getIdToken: () => user.getIdToken() } : null}
+          />
+        );
+
       case 'dashboard':
         const latestData = getLatestData();
         const chartData = getChartData();
@@ -1536,6 +1550,22 @@ export default function Dashboard() {
                 <Plane className="w-5 h-5" />
                 <span className="truncate font-normal">Drone Control</span>
                 {!profileComplete && <AlertCircle className="w-4 h-4 ml-auto text-orange-500" />}
+              </button>
+
+              <div className="mt-3 mb-1">
+                <div className="text-xs font-semibold uppercase tracking-wide text-green-100 mb-2">Green House</div>
+              </div>
+              <button
+                className={`flex items-center gap-3 px-3 py-2 rounded-md text-base font-normal transition-all duration-150 text-left ${
+                  active === 'atamagri-gh' ? 'bg-white/80 text-green-900 shadow-sm' : 'hover:bg-green-100 text-green-900'
+                }`}
+                onClick={() => {
+                  setActive('atamagri-gh');
+                  setSidebarOpen(false);
+                }}
+              >
+                <Sprout className="w-5 h-5" />
+                <span className="truncate font-normal">ATAMAGRI-GH</span>
               </button>
 
               <div className="mt-3 mb-1">

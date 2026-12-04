@@ -1,54 +1,57 @@
 {
   "rules": {
-    // Global timestamp check - Extended to December 31, 2026
-    ".read": "now < 1798761600000",
-    ".write": "now < 1798761600000",
+    // Default: semua tertutup. Tidak ada lagi aturan sementara "now < ..." yang kedaluwarsa.
+    ".read": false,
+    ".write": false,
 
-    // Sensor data - Allow authenticated users to read, allow IoT devices to write
+    // Data sensor dari perangkat (ESP32 cuaca & green house GH-xxx).
+    // - Siapa pun boleh MENAMBAH data baru (perangkat & endpoint Vercel menulis tanpa login),
+    //   tetapi tidak boleh mengubah atau menghapus data yang sudah ada (kecuali admin).
+    // - Dibaca publik karena endpoint GET /api/iot/sensor-data dan aplikasi mobile membacanya.
     "sensor_data": {
-      ".read": "auth != null",
-      ".write": "auth != null",
+      ".read": true,
       ".indexOn": ["device_id", "timestamp", "received_at"],
       "$sensorId": {
-        ".validate": "newData.hasChildren(['device_id', 'timestamp'])"
+        ".write": "(!data.exists() && newData.exists()) || (auth != null && auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')) || (auth != null && auth.token.admin == true)",
+        ".validate": "newData.hasChildren(['device_id', 'timestamp']) && newData.child('device_id').isString() && newData.child('device_id').val().matches(/^[A-Za-z0-9_-]{1,64}$/)"
       }
     },
 
-    // Devices - Only owners and admins can read/write
+    // Ringkasan data terakhir (dibaca aplikasi mobile).
+    "latest_reading": {
+      ".read": "auth != null",
+      ".write": "auth != null && auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com' || auth.token.admin == true)"
+    },
+
+    // Profil pengguna: hanya pemilik akun & admin.
+    "users": {
+      ".read": "auth != null && (auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))",
+      "$uid": {
+        ".read": "auth != null && (auth.uid == $uid || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))",
+        ".write": "auth != null && (auth.uid == $uid || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))",
+        // Pengguna biasa tidak boleh menjadikan dirinya admin.
+        "role": {
+          ".validate": "newData.val() == data.val() || newData.val() == 'user' || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com'))"
+        }
+      }
+    },
+
+    // Registrasi perangkat: dibaca pengguna login, diubah pemilik atau admin.
     "devices": {
       ".read": "auth != null",
       "$deviceId": {
-        ".write": "auth != null && (
-          !data.exists() ||
-          auth.uid == data.child('owner').val() ||
-          root.child('users').child(auth.uid).child('role').val() == 'admin'
-        )",
-        ".validate": "newData.hasChildren(['owner', 'status', 'type'])"
+        ".write": "auth != null && (!data.exists() || auth.uid == data.child('owner').val() || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))"
       }
     },
 
-    // Users - Users can only read/write their own data
-    "users": {
-      "$uid": {
-        ".read": "auth != null && (auth.uid == $uid || root.child('users').child(auth.uid).child('role').val() == 'admin')",
-        ".write": "auth != null && (auth.uid == $uid || root.child('users').child(auth.uid).child('role').val() == 'admin')"
-      }
-    },
-
-    // Drones - Only owners and admins can read/write
     "drones": {
       ".read": "auth != null",
       "$droneId": {
-        ".write": "auth != null && (
-          !data.exists() ||
-          auth.uid == data.child('owner').val() ||
-          root.child('users').child(auth.uid).child('role').val() == 'admin'
-        )",
-        ".validate": "newData.hasChildren(['owner', 'status'])"
+        ".write": "auth != null && (!data.exists() || auth.uid == data.child('owner').val() || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))"
       }
     },
 
-    // Stations - Allow authenticated users to read and write
+    // Stasiun cuaca yang dikelola dari dashboard.
     "stations": {
       ".read": "auth != null",
       ".write": "auth != null",
@@ -57,10 +60,74 @@
       }
     },
 
-    // System metadata
+    // Artikel: dibaca publik, ditulis admin.
+    "articles": {
+      ".read": true,
+      ".write": "auth != null && (auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))"
+    },
+
+    // ATAMAGRI-GH: pengaturan tanaman, perintah & catatan aktuator per perangkat green house.
+    // Pengguna yang memiliki perangkat (users/{uid}/devices/greenhouse|primary|0..2 == deviceId) atau admin
+    // boleh mengubah pengaturan dan mengirim perintah. ESP32 (lewat /api/iot/greenhouse, tanpa login)
+    // hanya boleh membaca pengaturan/perintah, memperbarui status perintah, dan menambah catatan.
+    "greenhouse": {
+      "$deviceId": {
+        ".read": "(auth != null && (root.child('users').child(auth.uid).child('devices').child('greenhouse').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('primary').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('0').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('1').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('2').val() == $deviceId || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com'))))",
+        "settings": {
+          ".read": true,
+          ".write": "(auth != null && (root.child('users').child(auth.uid).child('devices').child('greenhouse').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('primary').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('0').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('1').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('2').val() == $deviceId || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com'))))",
+          ".validate": "newData.hasChildren(['ranges', 'actuators'])"
+        },
+        "commands": {
+          ".read": true,
+          ".indexOn": ["status", "created_at"],
+          "$cmdId": {
+            ".write": "((auth != null && (root.child('users').child(auth.uid).child('devices').child('greenhouse').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('primary').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('0').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('1').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('2').val() == $deviceId || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))) && (!data.exists() || newData.child('status').val() == 'cancelled')) || (data.exists() && newData.exists() && newData.child('actuator').val() == data.child('actuator').val() && newData.child('action').val() == data.child('action').val() && newData.child('created_at').val() == data.child('created_at').val())",
+            ".validate": "newData.hasChildren(['actuator', 'action', 'status', 'created_at', 'expires_at']) && newData.child('actuator').val().matches(/^(pump|fan|mist|light)$/) && newData.child('action').val().matches(/^(on|off)$/) && newData.child('status').val().matches(/^(pending|delivered|done|failed|expired|cancelled)$/)"
+          }
+        },
+        "actuators": {
+          ".read": true,
+          "$key": {
+            ".write": true,
+            ".validate": "$key.matches(/^(pump|fan|mist|light)$/) && newData.hasChildren(['state', 'updated_at'])"
+          }
+        },
+        "actuator_log": {
+          ".indexOn": ["at"],
+          "$logId": {
+            ".write": "!data.exists() && newData.exists()",
+            ".validate": "newData.hasChildren(['actuator', 'state', 'source', 'at'])"
+          }
+        },
+        "notify": {
+          "$uid": {
+            ".write": "auth != null && auth.uid == $uid && (auth != null && (root.child('users').child(auth.uid).child('devices').child('greenhouse').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('primary').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('0').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('1').val() == $deviceId || root.child('users').child(auth.uid).child('devices').child('2').val() == $deviceId || auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com'))))"
+          }
+        },
+        // Hanya ditulis server (Firebase Admin) untuk jeda antar notifikasi.
+        "alert_state": {
+          ".write": false
+        }
+      }
+    },
+
+    // Langganan Web Push milik tiap pengguna (dibaca server lewat Firebase Admin).
+    "push_subscriptions": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": "auth != null && auth.uid == $uid"
+      }
+    },
+
+    // Khusus admin.
+    "registeredUsers": {
+      ".read": "auth != null && (auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))",
+      ".write": "auth != null && (auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))"
+    },
     "system": {
-      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'admin'",
-      ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'admin'"
+      ".read": "auth != null && (auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))",
+      ".write": "auth != null && (auth.token.admin == true || (auth.token.email_verified == true && (auth.token.email == 'admin@atamagri.com' || auth.token.email == 'abdulrosyid6122004@gmail.com')))"
     }
   }
 }
