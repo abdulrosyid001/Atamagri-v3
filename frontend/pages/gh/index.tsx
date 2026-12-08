@@ -63,7 +63,7 @@ interface SensorRecord {
 
 const DEFAULT_CFG: CloudGreenhouseConfig = {
   device_id: 'ESP32-GH-001',
-  send_interval_ms: 30000,
+  send_interval_ms: 10000,
   dry_1: 3200,
   wet_1: 1200,
   dry_2: 3200,

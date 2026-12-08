@@ -43,7 +43,8 @@ const byte DNS_PORT = 53;
 const int PIN_SOIL_1 = 32;
 const int PIN_SOIL_2 = 33;
 const int PIN_SOIL_3 = 34;
-#define DHTPIN 18
+#define DHTPIN_PRIMARY 18
+#define DHTPIN_ALT 4
 #define DHTTYPE DHT22
 const int RELAY_PIN = 19;
 const bool RELAY_ACTIVE_LOW = false; // Ubah ke true jika modul relay aktif saat LOW
@@ -60,7 +61,10 @@ const bool RELAY_ACTIVE_LOW = false; // Ubah ke true jika modul relay aktif saat
 #define SIM_BAUD 115200
 
 // --- INISIALISASI SENSOR & PERIPHERAL ---
-DHT dht(DHTPIN, DHTTYPE);
+DHT dht18(DHTPIN_PRIMARY, DHTTYPE);
+DHT dht4(DHTPIN_ALT, DHTTYPE);
+int activeDhtPin = DHTPIN_PRIMARY;
+int dhtFailStreak = 0;
 RTC_DS3231 rtc;
 BH1750 lightMeter;
 Adafruit_INA219 ina219;
@@ -123,7 +127,7 @@ struct GreenhouseConfig {
   // Cloud settings
   bool cloudEnabled = true;
   String cloudUrl = "https://www.atamagri.app/api/iot/sensor-data";
-  unsigned long cloudIntervalMs = 30000;
+  unsigned long cloudIntervalMs = 10000; // Upload ke cloud setiap 10 detik
   int configVersion = 0;
   // Relay settings
   bool relayAuto = false;
@@ -165,9 +169,10 @@ unsigned long lastStaRetryMs = 0;
 unsigned long lastSimRetryMs = 0;
 unsigned long lastSimPollMs = 0;
 
-const unsigned long READ_INTERVAL_MS = 2000;
+const unsigned long READ_INTERVAL_MS = 2500;
 const unsigned long LCD_INTERVAL_MS = 3000;
 int lcdPage = 0;
+unsigned int lcdRefreshCount = 0;
 
 // Cloud & Relay status tracking
 int lastCloudHttpCode = 0;
@@ -179,6 +184,16 @@ bool relayState = false;
 bool forceSimReconnect = false;
 
 // --- HELPER FUNCTIONS ---
+int readSoilAdcAvg(int pin) {
+  long sum = 0;
+  const int samples = 5;
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delay(2);
+  }
+  return (int)(sum / samples);
+}
+
 int convertAdcToPercent(int adc, int dryVal, int wetVal) {
   if (dryVal == wetVal) return 0;
   return constrain(map(adc, dryVal, wetVal, 0, 100), 0, 100);
@@ -190,9 +205,94 @@ void setRelayOutput(bool on) {
   digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
 }
 
+// Pulihkan bus I2C jika ada slave menahan SDA rendah setelah reset/upload
+void recoverI2CBus() {
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, OUTPUT);
+  for (int i = 0; i < 9; i++) {
+    digitalWrite(I2C_SCL, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(I2C_SCL, LOW);
+    delayMicroseconds(10);
+  }
+  // STOP condition
+  pinMode(I2C_SDA, OUTPUT);
+  digitalWrite(I2C_SDA, LOW);
+  delayMicroseconds(10);
+  digitalWrite(I2C_SCL, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(I2C_SDA, HIGH);
+  delayMicroseconds(10);
+}
+
+void initI2CBus() {
+  recoverI2CBus();
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(50000); // 50 kHz: jauh lebih stabil utk LCD 5V + RTC + BH1750 di bus 3.3V ESP32
+  Wire.setTimeOut(50);
+  delay(50);
+}
+
 bool checkI2CAddress(uint8_t addr) {
   Wire.beginTransmission(addr);
   return (Wire.endTransmission() == 0);
+}
+
+// Re-sinkronisasi cepat 4-bit HD44780 (PCF8574 0x27) tanpa memanggil Wire.begin() / delay 1000ms
+void lcdWriteNibbleRaw(uint8_t upperNibble) {
+  const uint8_t BL = 0x08;
+  const uint8_t EN = 0x04;
+  uint8_t data = (upperNibble & 0xF0) | BL;
+  Wire.beginTransmission(0x27);
+  Wire.write(data);
+  Wire.endTransmission();
+  Wire.beginTransmission(0x27);
+  Wire.write(data | EN);
+  Wire.endTransmission();
+  delayMicroseconds(2);
+  Wire.beginTransmission(0x27);
+  Wire.write(data);
+  Wire.endTransmission();
+  delayMicroseconds(60);
+}
+
+void resyncLcd4Bit() {
+  if (!checkI2CAddress(0x27)) {
+    lcdOk = false;
+    return;
+  }
+  lcdOk = true;
+  // Urutan reset HD44780 datasheet Fig. 24: kembalikan sinkronisasi 4-bit jika sempat tergeser
+  lcdWriteNibbleRaw(0x30);
+  delay(5);
+  lcdWriteNibbleRaw(0x30);
+  delay(5);
+  lcdWriteNibbleRaw(0x30);
+  delayMicroseconds(200);
+  lcdWriteNibbleRaw(0x20); // Masuk 4-bit mode
+  delayMicroseconds(200);
+  lcd.command(0x28); // Function set: 4-bit, 2 baris, 5x8
+  delayMicroseconds(100);
+  lcd.command(0x0C); // Display ON, cursor OFF, blink OFF
+  delayMicroseconds(100);
+  lcd.command(0x06); // Entry mode: kiri ke kanan
+  delayMicroseconds(100);
+  lcd.backlight();
+}
+
+void initLcdDisplay() {
+  lcdOk = checkI2CAddress(0x27);
+  if (!lcdOk) {
+    Serial.println("[I2C] LCD 16x2 (0x27) tidak terdeteksi.");
+    return;
+  }
+  lcd.init();
+  // lcd.init() memanggil Wire.begin() yang mereset clock ke 100kHz; kembalikan ke 50kHz
+  Wire.setClock(50000);
+  Wire.setTimeOut(50);
+  resyncLcd4Bit();
+  lcd.clear();
+  delay(5);
 }
 
 void scanI2CBus() {
@@ -237,26 +337,34 @@ bool initBH1750() {
 }
 
 String getISOTimestamp() {
+  // Format ISO-8601 WIB (UTC+7): YYYY-MM-DDTHH:MM:SS+07:00
   // 1. Prioritaskan waktu NTP bila sudah sinkron
-  struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 50) && timeinfo.tm_year > (2020 - 1900)) {
+  time_t rawUtc = time(nullptr);
+  if (rawUtc > 1600000000) {
     if (rtcOk && !rtcSyncedFromNtp) {
-      rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-                          timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
+      struct tm utcTm;
+      gmtime_r(&rawUtc, &utcTm);
+      rtc.adjust(DateTime(utcTm.tm_year + 1900, utcTm.tm_mon + 1, utcTm.tm_mday,
+                          utcTm.tm_hour, utcTm.tm_min, utcTm.tm_sec));
       rtcSyncedFromNtp = true;
       Serial.println("[RTC] Disinkronkan dengan waktu NTP (UTC).");
     }
-    char buffer[30];
-    strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+    time_t wibTime = rawUtc + (7 * 3600);
+    struct tm wibTm;
+    gmtime_r(&wibTime, &wibTm);
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02d+07:00",
+             wibTm.tm_year + 1900, wibTm.tm_mon + 1, wibTm.tm_mday,
+             wibTm.tm_hour, wibTm.tm_min, wibTm.tm_sec);
     return String(buffer);
   }
 
-  // 2. Gunakan RTC DS3231 (sangat berguna saat memakai SIM7600 tanpa WiFi/NTP)
+  // 2. Gunakan RTC DS3231 (RTC menyimpan UTC, konversi +7 jam ke WIB)
   if (rtcOk) {
-    DateTime now = rtc.now();
+    DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
     if (now.year() >= 2020 && now.year() <= 2099) {
-      char buffer[30];
-      snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+      char buffer[32];
+      snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02d+07:00",
                now.year(), now.month(), now.day(),
                now.hour(), now.minute(), now.second());
       return String(buffer);
@@ -281,6 +389,8 @@ String getFormattedClock() {
 }
 
 // --- NVS PERSISTENCE ---
+void saveConfig();
+
 void loadConfig() {
   prefs.begin("atamagri-gh", true);
   cfg.deviceId        = prefs.getString("deviceId", "ESP32-GH-001");
@@ -305,10 +415,33 @@ void loadConfig() {
   cfg.staPass         = prefs.getString("staPass", "");
   cfg.cloudEnabled    = prefs.getBool("cloudEn", true);
   cfg.cloudUrl        = prefs.getString("cloudUrl", "https://www.atamagri.app/api/iot/sensor-data");
-  cfg.cloudIntervalMs = prefs.getULong("cloudInt", 30000);
+  cfg.cloudIntervalMs = prefs.getULong("cloudInt", 10000);
   cfg.configVersion   = prefs.getInt("cfgVer", 0);
   cfg.relayAuto       = prefs.getBool("relayAuto", false);
+  int fwMig           = prefs.getInt("fwMig", 0);
   prefs.end();
+
+  // Perbaiki otomatis kalibrasi rusak (misal dry == wet == 0 akibat simpan form kosong) & migrasi interval 10 detik
+  bool needsSave = false;
+  if (abs(cfg.dry1 - cfg.wet1) < 50) { cfg.dry1 = 3200; cfg.wet1 = 1200; needsSave = true; }
+  if (abs(cfg.dry2 - cfg.wet2) < 50) { cfg.dry2 = 3200; cfg.wet2 = 1200; needsSave = true; }
+  if (abs(cfg.dry3 - cfg.wet3) < 50) { cfg.dry3 = 3200; cfg.wet3 = 1200; needsSave = true; }
+  if (cfg.soilDryMin <= 0 && cfg.soilWetMax <= 0) { cfg.soilDryMin = 30; cfg.soilWetMax = 75; needsSave = true; }
+  if (cfg.tempMax <= 0) { cfg.tempMax = 35; needsSave = true; }
+  if (cfg.humMax <= 0)  { cfg.humMax = 85; needsSave = true; }
+  if (cfg.deviceId.length() == 0) { cfg.deviceId = "ESP32-GH-001"; needsSave = true; }
+  if (cfg.cloudUrl.length() == 0) { cfg.cloudUrl = "https://www.atamagri.app/api/iot/sensor-data"; needsSave = true; }
+  if (fwMig < 2) {
+    cfg.cloudIntervalMs = 10000; // Migrasi sekali ke interval upload 10 detik
+    needsSave = true;
+  }
+  if (needsSave) {
+    saveConfig();
+    prefs.begin("atamagri-gh", false);
+    prefs.putInt("fwMig", 2);
+    prefs.end();
+    Serial.println("[CFG] Kalibrasi & interval 10 detik diperbaiki otomatis di Flash.");
+  }
 }
 
 void saveConfig() {
@@ -415,9 +548,6 @@ void maintainStaWiFi() {
 // --- SIM7600G-H MODEM MANAGEMENT ---
 void powerOnSim7600() {
   Serial.println("[SIM7600] Pulse PWRKEY (GPIO " + String(SIM_PWRKEY) + ")...");
-  // PENTING: Jangan tarik SIM_RESET ke LOW (pada banyak board SIM7600, RESET aktif LOW!)
-  pinMode(SIM_RESET, INPUT);
-
   pinMode(SIM_PWRKEY, OUTPUT);
   digitalWrite(SIM_PWRKEY, LOW);
   delay(100);
@@ -661,12 +791,17 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
   int newVer = remoteCfg["version"] | cfg.configVersion;
   if (newVer <= cfg.configVersion) return;
 
-  if (remoteCfg.containsKey("dry_1")) cfg.dry1 = constrain(remoteCfg["dry_1"].as<int>(), 0, 4095);
-  if (remoteCfg.containsKey("wet_1")) cfg.wet1 = constrain(remoteCfg["wet_1"].as<int>(), 0, 4095);
-  if (remoteCfg.containsKey("dry_2")) cfg.dry2 = constrain(remoteCfg["dry_2"].as<int>(), 0, 4095);
-  if (remoteCfg.containsKey("wet_2")) cfg.wet2 = constrain(remoteCfg["wet_2"].as<int>(), 0, 4095);
-  if (remoteCfg.containsKey("dry_3")) cfg.dry3 = constrain(remoteCfg["dry_3"].as<int>(), 0, 4095);
-  if (remoteCfg.containsKey("wet_3")) cfg.wet3 = constrain(remoteCfg["wet_3"].as<int>(), 0, 4095);
+  int nDry1 = remoteCfg.containsKey("dry_1") ? constrain(remoteCfg["dry_1"].as<int>(), 0, 4095) : cfg.dry1;
+  int nWet1 = remoteCfg.containsKey("wet_1") ? constrain(remoteCfg["wet_1"].as<int>(), 0, 4095) : cfg.wet1;
+  if (abs(nDry1 - nWet1) >= 50) { cfg.dry1 = nDry1; cfg.wet1 = nWet1; }
+
+  int nDry2 = remoteCfg.containsKey("dry_2") ? constrain(remoteCfg["dry_2"].as<int>(), 0, 4095) : cfg.dry2;
+  int nWet2 = remoteCfg.containsKey("wet_2") ? constrain(remoteCfg["wet_2"].as<int>(), 0, 4095) : cfg.wet2;
+  if (abs(nDry2 - nWet2) >= 50) { cfg.dry2 = nDry2; cfg.wet2 = nWet2; }
+
+  int nDry3 = remoteCfg.containsKey("dry_3") ? constrain(remoteCfg["dry_3"].as<int>(), 0, 4095) : cfg.dry3;
+  int nWet3 = remoteCfg.containsKey("wet_3") ? constrain(remoteCfg["wet_3"].as<int>(), 0, 4095) : cfg.wet3;
+  if (abs(nDry3 - nWet3) >= 50) { cfg.dry3 = nDry3; cfg.wet3 = nWet3; }
   if (remoteCfg.containsKey("send_interval_ms")) {
     unsigned long iv = remoteCfg["send_interval_ms"].as<unsigned long>();
     if (iv >= 5000 && iv <= 300000) cfg.cloudIntervalMs = iv;
@@ -1001,18 +1136,42 @@ bool sendToCloud() {
 
 // --- SENSOR READING & RELAY CONTROL ---
 void readSensors() {
-  int adc1 = analogRead(PIN_SOIL_1);
-  int adc2 = analogRead(PIN_SOIL_2);
-  int adc3 = analogRead(PIN_SOIL_3);
+  int adc1 = readSoilAdcAvg(PIN_SOIL_1);
+  int adc2 = readSoilAdcAvg(PIN_SOIL_2);
+  int adc3 = readSoilAdcAvg(PIN_SOIL_3);
 
   int s1 = convertAdcToPercent(adc1, cfg.dry1, cfg.wet1);
   int s2 = convertAdcToPercent(adc2, cfg.dry2, cfg.wet2);
   int s3 = convertAdcToPercent(adc3, cfg.dry3, cfg.wet3);
   float avg = round(((s1 + s2 + s3) / 3.0f) * 10.0f) / 10.0f;
 
-  float t = dht.readTemperature();
-  float h = dht.readHumidity();
+  // Baca DHT22 dengan auto-deteksi GPIO 18 & GPIO 4
+  DHT* activeDht = (activeDhtPin == DHTPIN_ALT) ? &dht4 : &dht18;
+  float t = activeDht->readTemperature();
+  float h = activeDht->readHumidity();
   bool dOk = !(isnan(t) || isnan(h));
+
+  if (!dOk) {
+    dhtFailStreak++;
+    // Jika pin aktif gagal, coba pin alternatif (GPIO 4 <-> GPIO 18)
+    if (dhtFailStreak >= 2) {
+      int altPin = (activeDhtPin == DHTPIN_PRIMARY) ? DHTPIN_ALT : DHTPIN_PRIMARY;
+      DHT* altDht = (altPin == DHTPIN_ALT) ? &dht4 : &dht18;
+      float tAlt = altDht->readTemperature();
+      float hAlt = altDht->readHumidity();
+      if (!(isnan(tAlt) || isnan(hAlt))) {
+        activeDhtPin = altPin;
+        t = tAlt;
+        h = hAlt;
+        dOk = true;
+        dhtFailStreak = 0;
+        Serial.println("[DHT22] Terdeteksi aktif di GPIO " + String(activeDhtPin) + "!");
+      }
+    }
+  } else {
+    dhtFailStreak = 0;
+  }
+
   if (!dOk) {
     t = 0; h = 0;
   } else {
@@ -1098,7 +1257,8 @@ void readSensors() {
   Serial.print("Tanah  : S1="); Serial.print(s1); Serial.print("% ("); Serial.print(adc1); Serial.print(") ");
   Serial.print("S2="); Serial.print(s2); Serial.print("% ("); Serial.print(adc2); Serial.print(") ");
   Serial.print("S3="); Serial.print(s3); Serial.print("% ("); Serial.print(adc3); Serial.println(")");
-  Serial.print("Udara  : "); Serial.print(t, 1); Serial.print(" C | Lembab: "); Serial.print(h, 1); Serial.println("%");
+  Serial.print("Udara  : "); Serial.print(t, 1); Serial.print(" C | Lembab: "); Serial.print(h, 1);
+  Serial.println("% (DHT22 GPIO " + String(activeDhtPin) + (dOk ? " OK)" : " ERR)"));
   Serial.print("Cahaya : "); Serial.print(lux, 1); Serial.print(" lux | Daya: ");
   Serial.print(busV, 2); Serial.print("V @ "); Serial.print(currMa, 1); Serial.print("mA (");
   Serial.print(pwrW, 2); Serial.println("W)");
@@ -1107,46 +1267,81 @@ void readSensors() {
   Serial.print(" | WiFi="); Serial.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline");
 }
 
+void lcdPrintRow(uint8_t row, const char* text) {
+  char buf[17];
+  int len = 0;
+  while (len < 16 && text[len] != '\0') {
+    char c = text[len];
+    // Pastikan hanya karakter ASCII tercetak agar LCD tidak memunculkan simbol acak
+    buf[len] = (c >= 32 && c <= 126) ? c : ' ';
+    len++;
+  }
+  while (len < 16) buf[len++] = ' ';
+  buf[16] = '\0';
+  lcd.setCursor(0, row);
+  lcd.print(buf);
+}
+
 void updateLcdDisplay() {
-  if (!lcdOk) return;
-  lcd.clear();
+  if (!checkI2CAddress(0x27)) {
+    lcdOk = false;
+    return;
+  }
+  if (!lcdOk) {
+    // LCD baru terpasang kembali -> re-sinkronisasi otomatis
+    resyncLcd4Bit();
+  }
+  // Re-sinkronisasi 4-bit berkala setiap ~60 detik agar kebal terhadap noise/lonjakan WiFi
+  if (lcdRefreshCount > 0 && (lcdRefreshCount % 20 == 0)) {
+    resyncLcd4Bit();
+  }
+  lcdRefreshCount++;
+
+  char line0[24];
+  char line1[24];
+
   if (lcdPage == 0) {
-    lcd.setCursor(0, 0);
-    lcd.print("T:"); lcd.print(latest.soil1); lcd.print(",");
-    lcd.print(latest.soil2); lcd.print(","); lcd.print(latest.soil3); lcd.print("%");
-    lcd.setCursor(0, 1);
-    lcd.print("S:"); lcd.print(latest.tempC, 1); lcd.print("C H:");
-    lcd.print(latest.humPct, 0); lcd.print("%");
+    snprintf(line0, sizeof(line0), "T:%d,%d,%d%%", latest.soil1, latest.soil2, latest.soil3);
+    if (latest.dhtValid) {
+      snprintf(line1, sizeof(line1), "S:%.1fC H:%.0f%%", latest.tempC, latest.humPct);
+    } else {
+      snprintf(line1, sizeof(line1), "DHT22: Menunggu");
+    }
   } else if (lcdPage == 1) {
-    lcd.setCursor(0, 0);
     if (rtcOk) {
       DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
-      char tbuf[17];
-      snprintf(tbuf, sizeof(tbuf), "Jam: %02d:%02d:%02d", now.hour(), now.minute(), now.second());
-      lcd.print(tbuf);
+      snprintf(line0, sizeof(line0), "WIB %02d:%02d:%02d", now.hour(), now.minute(), now.second());
     } else {
-      lcd.print("Up: "); lcd.print(latest.uptimeSec); lcd.print("s");
+      snprintf(line0, sizeof(line0), "Up: %lus", latest.uptimeSec);
     }
-    lcd.setCursor(0, 1);
-    lcd.print("Lux: "); lcd.print(latest.lux, 0); lcd.print(" lx");
+    if (latest.luxValid) {
+      snprintf(line1, sizeof(line1), "Lux: %.0f lx", latest.lux);
+    } else {
+      snprintf(line1, sizeof(line1), "Lux: --");
+    }
   } else if (lcdPage == 2) {
-    lcd.setCursor(0, 0);
-    lcd.print("Teg: "); lcd.print(latest.busVoltageV, 2); lcd.print(" V");
-    lcd.setCursor(0, 1);
-    lcd.print("Arus: "); lcd.print(latest.currentMa, 1); lcd.print(" mA");
-  } else {
-    lcd.setCursor(0, 0);
-    if (simGprsConnected) {
-      lcd.print("4G OK CSQ:"); lcd.print(simSignalCsq);
-    } else if (WiFi.status() == WL_CONNECTED) {
-      lcd.print("WiFi Connected");
+    if (latest.inaValid) {
+      snprintf(line0, sizeof(line0), "Teg: %.2f V", latest.busVoltageV);
+      snprintf(line1, sizeof(line1), "Arus: %.1f mA", latest.currentMa);
     } else {
-      lcd.print("Net: Offline");
+      snprintf(line0, sizeof(line0), "Tanah Avg: %.0f%%", latest.soilAvg);
+      snprintf(line1, sizeof(line1), "ADC:%d/%d/%d", latest.adc1, latest.adc2, latest.adc3);
     }
-    lcd.setCursor(0, 1);
-    lcd.print("Rly:"); lcd.print(relayState ? "ON " : "OFF");
-    lcd.print(" C:"); lcd.print(lastCloudHttpCode == 200 ? "OK" : String(lastCloudHttpCode));
+  } else {
+    if (simGprsConnected) {
+      snprintf(line0, sizeof(line0), "4G OK CSQ:%d", simSignalCsq);
+    } else if (WiFi.status() == WL_CONNECTED) {
+      snprintf(line0, sizeof(line0), "WiFi OK");
+    } else {
+      snprintf(line0, sizeof(line0), "Net: Offline");
+    }
+    snprintf(line1, sizeof(line1), "Rly:%s C:%s",
+             relayState ? "ON " : "OFF",
+             lastCloudHttpCode == 200 ? "OK" : String(lastCloudHttpCode).c_str());
   }
+
+  lcdPrintRow(0, line0);
+  lcdPrintRow(1, line1);
   lcdPage = (lcdPage + 1) % 4;
 }
 
@@ -1275,20 +1470,43 @@ void handleApiPostConfig() {
   bool wifiChanged = false;
   bool simChanged = false;
 
-  if (doc.containsKey("device_id"))    cfg.deviceId = doc["device_id"].as<String>();
-  if (doc.containsKey("label_1"))      cfg.label1 = doc["label_1"].as<String>();
-  if (doc.containsKey("label_2"))      cfg.label2 = doc["label_2"].as<String>();
-  if (doc.containsKey("label_3"))      cfg.label3 = doc["label_3"].as<String>();
-  if (doc.containsKey("dry_1"))        cfg.dry1 = constrain(doc["dry_1"].as<int>(), 0, 4095);
-  if (doc.containsKey("wet_1"))        cfg.wet1 = constrain(doc["wet_1"].as<int>(), 0, 4095);
-  if (doc.containsKey("dry_2"))        cfg.dry2 = constrain(doc["dry_2"].as<int>(), 0, 4095);
-  if (doc.containsKey("wet_2"))        cfg.wet2 = constrain(doc["wet_2"].as<int>(), 0, 4095);
-  if (doc.containsKey("dry_3"))        cfg.dry3 = constrain(doc["dry_3"].as<int>(), 0, 4095);
-  if (doc.containsKey("wet_3"))        cfg.wet3 = constrain(doc["wet_3"].as<int>(), 0, 4095);
-  if (doc.containsKey("soil_dry_min")) cfg.soilDryMin = constrain(doc["soil_dry_min"].as<int>(), 0, 100);
-  if (doc.containsKey("soil_wet_max")) cfg.soilWetMax = constrain(doc["soil_wet_max"].as<int>(), 0, 100);
-  if (doc.containsKey("temp_max"))     cfg.tempMax = constrain(doc["temp_max"].as<int>(), 0, 80);
-  if (doc.containsKey("humidity_max")) cfg.humMax = constrain(doc["humidity_max"].as<int>(), 0, 100);
+  if (doc.containsKey("device_id")) {
+    String dev = doc["device_id"].as<String>();
+    dev.trim();
+    if (dev.length() > 0) cfg.deviceId = dev;
+  }
+  if (doc.containsKey("label_1") && doc["label_1"].as<String>().length() > 0) cfg.label1 = doc["label_1"].as<String>();
+  if (doc.containsKey("label_2") && doc["label_2"].as<String>().length() > 0) cfg.label2 = doc["label_2"].as<String>();
+  if (doc.containsKey("label_3") && doc["label_3"].as<String>().length() > 0) cfg.label3 = doc["label_3"].as<String>();
+  {
+    int nDry1 = doc.containsKey("dry_1") ? constrain(doc["dry_1"].as<int>(), 0, 4095) : cfg.dry1;
+    int nWet1 = doc.containsKey("wet_1") ? constrain(doc["wet_1"].as<int>(), 0, 4095) : cfg.wet1;
+    if (abs(nDry1 - nWet1) >= 50) { cfg.dry1 = nDry1; cfg.wet1 = nWet1; }
+
+    int nDry2 = doc.containsKey("dry_2") ? constrain(doc["dry_2"].as<int>(), 0, 4095) : cfg.dry2;
+    int nWet2 = doc.containsKey("wet_2") ? constrain(doc["wet_2"].as<int>(), 0, 4095) : cfg.wet2;
+    if (abs(nDry2 - nWet2) >= 50) { cfg.dry2 = nDry2; cfg.wet2 = nWet2; }
+
+    int nDry3 = doc.containsKey("dry_3") ? constrain(doc["dry_3"].as<int>(), 0, 4095) : cfg.dry3;
+    int nWet3 = doc.containsKey("wet_3") ? constrain(doc["wet_3"].as<int>(), 0, 4095) : cfg.wet3;
+    if (abs(nDry3 - nWet3) >= 50) { cfg.dry3 = nDry3; cfg.wet3 = nWet3; }
+  }
+  if (doc.containsKey("soil_dry_min")) {
+    int v = constrain(doc["soil_dry_min"].as<int>(), 0, 100);
+    if (v > 0 || (doc.containsKey("soil_wet_max") && doc["soil_wet_max"].as<int>() > 0)) cfg.soilDryMin = v;
+  }
+  if (doc.containsKey("soil_wet_max")) {
+    int v = constrain(doc["soil_wet_max"].as<int>(), 0, 100);
+    if (v > 0) cfg.soilWetMax = v;
+  }
+  if (doc.containsKey("temp_max")) {
+    int v = constrain(doc["temp_max"].as<int>(), 0, 80);
+    if (v > 0) cfg.tempMax = v;
+  }
+  if (doc.containsKey("humidity_max")) {
+    int v = constrain(doc["humidity_max"].as<int>(), 0, 100);
+    if (v > 0) cfg.humMax = v;
+  }
   if (doc.containsKey("relay_auto"))   cfg.relayAuto = doc["relay_auto"].as<bool>();
 
   if (doc.containsKey("net_mode")) {
@@ -1894,7 +2112,7 @@ function populateCfgForm(c){
   document.getElementById('cStaSsid').value = c.sta_ssid || '';
   document.getElementById('cStaPass').value = c.sta_pass || '';
   document.getElementById('cCloudUrl').value = c.cloud_url || '';
-  document.getElementById('cCloudInt').value = c.cloud_interval_ms || 30000;
+  document.getElementById('cCloudInt').value = c.cloud_interval_ms || 10000;
   document.getElementById('cCloudEn').checked = !!c.cloud_enabled;
   document.getElementById('cDevId').value = c.device_id;
   document.getElementById('cLbl1').value = c.label_1;
@@ -2003,6 +2221,10 @@ async function toggleAuto(){
 }
 
 async function saveCfg(){
+  const numVal = (id) => {
+    const raw = document.getElementById(id).value;
+    return raw === '' ? undefined : Number(raw);
+  };
   const payload = {
     net_mode: document.getElementById('cNetMode').value,
     sim_apn: document.getElementById('cSimApn').value.trim(),
@@ -2011,23 +2233,21 @@ async function saveCfg(){
     sta_ssid: document.getElementById('cStaSsid').value.trim(),
     sta_pass: document.getElementById('cStaPass').value,
     cloud_url: document.getElementById('cCloudUrl').value.trim(),
-    cloud_interval_ms: Number(document.getElementById('cCloudInt').value),
     cloud_enabled: document.getElementById('cCloudEn').checked,
     device_id: document.getElementById('cDevId').value.trim(),
     label_1: document.getElementById('cLbl1').value,
     label_2: document.getElementById('cLbl2').value,
     label_3: document.getElementById('cLbl3').value,
-    dry_1: Number(document.getElementById('cDry1').value),
-    wet_1: Number(document.getElementById('cWet1').value),
-    dry_2: Number(document.getElementById('cDry2').value),
-    wet_2: Number(document.getElementById('cWet2').value),
-    dry_3: Number(document.getElementById('cDry3').value),
-    wet_3: Number(document.getElementById('cWet3').value),
-    soil_dry_min: Number(document.getElementById('cDryMin').value),
-    soil_wet_max: Number(document.getElementById('cWetMax').value),
-    temp_max: Number(document.getElementById('cTempMax').value),
-    humidity_max: Number(document.getElementById('cHumMax').value),
   };
+  const optNums = [
+    ['cloud_interval_ms','cCloudInt'],
+    ['dry_1','cDry1'],['wet_1','cWet1'],
+    ['dry_2','cDry2'],['wet_2','cWet2'],
+    ['dry_3','cDry3'],['wet_3','cWet3'],
+    ['soil_dry_min','cDryMin'],['soil_wet_max','cWetMax'],
+    ['temp_max','cTempMax'],['humidity_max','cHumMax']
+  ];
+  optNums.forEach(([k,id])=>{ const v = numVal(id); if(v !== undefined && !isNaN(v)) payload[k] = v; });
   try{
     const r = await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const j = await r.json();
@@ -2104,24 +2324,41 @@ void setup() {
 
   loadConfig();
 
+  // Konfigurasi ADC 12-bit penuh (0 - 3.3V -> 0 - 4095) untuk 3 sensor tanah
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  pinMode(PIN_SOIL_1, INPUT);
+  pinMode(PIN_SOIL_2, INPUT);
+  pinMode(PIN_SOIL_3, INPUT);
+
   // Relay default OFF saat boot
   pinMode(RELAY_PIN, OUTPUT);
   setRelayOutput(false);
 
-  // Inisialisasi I2C Bersama (SDA=21, SCL=22 @ 100kHz) & Sensor
-  Wire.begin(I2C_SDA, I2C_SCL);
-  Wire.setClock(100000);
-  delay(100);
+  // Inisialisasi I2C Bersama (SDA=21, SCL=22 @ 50kHz + Bus Recovery) & Sensor
+  initI2CBus();
   scanI2CBus();
 
-  dht.begin();
+  dht18.begin();
+  dht4.begin();
+  delay(2200); // Warmup wajib DHT22 >= 2 detik sebelum pembacaan pertama
+  // Deteksi awal DHT22 di GPIO 18 lalu GPIO 4
+  if (!isnan(dht18.readTemperature())) {
+    activeDhtPin = DHTPIN_PRIMARY;
+    Serial.println("[DHT22] Terdeteksi di GPIO 18");
+  } else if (!isnan(dht4.readTemperature())) {
+    activeDhtPin = DHTPIN_ALT;
+    Serial.println("[DHT22] Terdeteksi di GPIO 4");
+  } else {
+    Serial.println("[DHT22] Belum merespons di GPIO 18 maupun GPIO 4 (cek kabel VCC/GND/DATA)");
+  }
 
   rtcOk = rtc.begin();
   if (!rtcOk) {
     Serial.println("[I2C] RTC DS3231 tidak terdeteksi.");
   } else if (rtc.lostPower()) {
-    Serial.println("[I2C] RTC kehilangan daya, set ke waktu kompilasi.");
-    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    Serial.println("[I2C] RTC kehilangan daya, set ke waktu kompilasi (konversi ke UTC).");
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)) - TimeSpan(0, 7, 0, 0));
   }
 
   if (!initBH1750()) {
@@ -2131,16 +2368,10 @@ void setup() {
   ina219Ok = ina219.begin();
   if (!ina219Ok) Serial.println("[I2C] INA219 tidak terdeteksi.");
 
-  lcdOk = checkI2CAddress(0x27);
+  initLcdDisplay();
   if (lcdOk) {
-    lcd.init();
-    lcd.backlight();
-    lcd.setCursor(0, 0);
-    lcd.print("Atamagri GH 4G");
-    lcd.setCursor(0, 1);
-    lcd.print("Inisialisasi...");
-  } else {
-    Serial.println("[I2C] LCD 16x2 (0x27) tidak terdeteksi.");
+    lcdPrintRow(0, "Atamagri GH 4G");
+    lcdPrintRow(1, "Inisialisasi...");
   }
 
   // Mode WiFi Hybrid: Local AP (http://atamagri.gh) + STA opsional
@@ -2197,8 +2428,16 @@ void setup() {
   Serial.print("Local URL  : http://"); Serial.println(LOCAL_DOMAIN);
   Serial.print("Local IP   : http://"); Serial.println(apIP);
   Serial.print("Cloud API  : "); Serial.println(cfg.cloudUrl);
-  Serial.println("Pins: Soil=32,33,34 | DHT22=18 | Relay=19 | I2C=21,22 | SIM=RX16,TX17,PWR5,RST4");
+  Serial.print("Cloud Intv : "); Serial.print(cfg.cloudIntervalMs / 1000); Serial.println(" detik (Timestamp WIB UTC+7)");
+  Serial.printf("Kalibrasi  : S1(%d..%d) S2(%d..%d) S3(%d..%d)\n", cfg.dry1, cfg.wet1, cfg.dry2, cfg.wet2, cfg.dry3, cfg.wet3);
+  Serial.println("Pins: Soil=32,33,34 | DHT22=18/4 | Relay=19 | I2C=21,22 (50kHz) | SIM=RX16,TX17,PWR5");
   Serial.println("-------------------------------------------------");
+
+  // Re-sinkronisasi LCD setelah WiFi AP/STA & SIM aktif (mencegah random char akibat lonjakan arus WiFi saat boot)
+  if (lcdOk) {
+    Wire.setClock(50000);
+    resyncLcd4Bit();
+  }
 
   readSensors();
   updateLcdDisplay();
@@ -2234,8 +2473,8 @@ void loop() {
     readSensors();
   }
 
-  // 2. Rotasi halaman LCD setiap 3 detik
-  if (lcdOk && (now - lastLcdMs >= LCD_INTERVAL_MS)) {
+  // 2. Rotasi halaman LCD setiap 3 detik (termasuk auto-detect jika LCD sempat dilepas)
+  if (now - lastLcdMs >= LCD_INTERVAL_MS) {
     lastLcdMs = now;
     updateLcdDisplay();
   }
