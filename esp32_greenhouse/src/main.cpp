@@ -1,9 +1,15 @@
-// Atamagri Greenhouse — ESP32 Hybrid AP + Cloud (STA) Firmware
-// Sensors: 3x Soil Moisture (Pin 32, 33, 34) + DHT22 (Pin 4)
+// Atamagri Greenhouse — ESP32 Hybrid AP + SIM7600G-H (4G LTE) + WiFi Cloud Firmware
+// Sensors & IO:
+//   - 3x Soil Moisture : GPIO 32, 33, 34
+//   - DHT22            : GPIO 18
+//   - Relay            : GPIO 19
+//   - I2C (SDA=21,SCL=22): RTC DS3231, BH1750 (Lux), INA219 (V/mA/W), LCD 16x2 (0x27)
+//   - SIM7600G-H       : RX=16, TX=17, PWRKEY=5, RESET=4
 // Local AP : SSID = "Atamagri-Greenhouse" | PASS = "atamagri123" | http://atamagri.gh
 // Cloud    : https://www.atamagri.app/api/iot/sensor-data  (Dashboard: https://www.atamagri.app/gh)
 
 #include <Arduino.h>
+#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -12,8 +18,20 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
-#include <DHT.h>
 #include <time.h>
+
+// --- Sensor & Peripheral Libraries ---
+#include <DHT.h>
+#include <RTClib.h>
+#include <BH1750.h>
+#include <Adafruit_INA219.h>
+#include <LiquidCrystal_I2C.h>
+
+// --- SIM7600G-H Cellular + TLS Libraries ---
+#define TINY_GSM_MODEM_SIM7600
+#define TINY_GSM_RX_BUFFER 1024
+#include <TinyGsmClient.h>
+#include <ESP_SSLClient.h>
 
 // --- WIFI ACCESS POINT CONFIG ---
 const char* AP_SSID = "Atamagri-Greenhouse";
@@ -21,15 +39,45 @@ const char* AP_PASS = "atamagri123";
 const char* LOCAL_DOMAIN = "atamagri.gh";
 const byte DNS_PORT = 53;
 
-// --- PIN SENSOR TANAH ---
+// --- KONFIGURASI PIN ---
 const int PIN_SOIL_1 = 32;
 const int PIN_SOIL_2 = 33;
 const int PIN_SOIL_3 = 34;
-
-// --- PIN SENSOR DHT22 ---
-#define DHTPIN 4
+#define DHTPIN 18
 #define DHTTYPE DHT22
+const int RELAY_PIN = 19;
+const bool RELAY_ACTIVE_LOW = false; // Ubah ke true jika modul relay aktif saat LOW
+
+// --- PIN SIM7600G-H ---
+#define SIM_TX 17
+#define SIM_RX 16
+#define SIM_PWRKEY 5
+#define SIM_RESET 4
+#define SIM_BAUD 115200
+
+// --- INISIALISASI SENSOR & PERIPHERAL ---
 DHT dht(DHTPIN, DHTTYPE);
+RTC_DS3231 rtc;
+BH1750 lightMeter;
+Adafruit_INA219 ina219;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+bool rtcOk = false;
+bool bh1750Ok = false;
+bool ina219Ok = false;
+bool lcdOk = false;
+
+// --- OBJEK SIM7600G-H ---
+HardwareSerial SerialAT(2);
+TinyGsm modem(SerialAT);
+TinyGsmClient gsmClient(modem);
+ESP_SSLClient sslClient;
+
+bool simModemReady = false;
+bool simGprsConnected = false;
+int simSignalCsq = 99;
+String simOperator = "";
+String simLocalIp = "";
 
 // --- WEB SERVER, DNS & NVS STORAGE ---
 WebServer server(80);
@@ -49,13 +97,20 @@ struct GreenhouseConfig {
   int soilWetMax = 75;
   int tempMax = 35;
   int humMax = 85;
-  // Internet / Cloud settings
+  // Network & SIM7600 settings
+  String netMode = "auto"; // "auto" (WiFi fallback SIM7600), "sim", "wifi"
+  String simApn = "internet";
+  String simUser = "";
+  String simPass = "";
   String staSsid = "";
   String staPass = "";
+  // Cloud settings
   bool cloudEnabled = true;
   String cloudUrl = "https://www.atamagri.app/api/iot/sensor-data";
-  unsigned long cloudIntervalMs = 15000;
+  unsigned long cloudIntervalMs = 30000;
   int configVersion = 0;
+  // Relay settings
+  bool relayAuto = false;
 };
 
 GreenhouseConfig cfg;
@@ -69,9 +124,17 @@ struct SensorReading {
   float tempC;
   float humPct;
   bool dhtValid;
+  float lux;
+  bool luxValid;
+  float busVoltageV;
+  float currentMa;
+  float powerW;
+  bool inaValid;
+  bool relayOn;
+  uint32_t rtcUnix;
 };
 
-SensorReading latest = {0, 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, false};
+SensorReading latest = {0, 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, false, 0.0f, false, 0.0f, 0.0f, 0.0f, false, false, 0};
 
 // Ring buffer for last 30 readings
 const int HISTORY_SIZE = 30;
@@ -80,30 +143,86 @@ int historyCount = 0;
 int historyHead = 0;
 
 unsigned long lastReadMs = 0;
+unsigned long lastLcdMs = 0;
 unsigned long lastCloudSendMs = 0;
 unsigned long lastStaRetryMs = 0;
-const unsigned long READ_INTERVAL_MS = 2000;
+unsigned long lastSimRetryMs = 0;
+unsigned long lastSimPollMs = 0;
 
-// Cloud status tracking
+const unsigned long READ_INTERVAL_MS = 2000;
+const unsigned long LCD_INTERVAL_MS = 3000;
+int lcdPage = 0;
+
+// Cloud & Relay status tracking
 int lastCloudHttpCode = 0;
 String lastCloudMsg = "Belum mengirim";
+String lastCloudTransport = "-";
 bool ntpConfigured = false;
+bool rtcSyncedFromNtp = false;
+bool relayState = false;
+bool forceSimReconnect = false;
 
+// --- HELPER FUNCTIONS ---
 int convertAdcToPercent(int adc, int dryVal, int wetVal) {
   if (dryVal == wetVal) return 0;
   return constrain(map(adc, dryVal, wetVal, 0, 100), 0, 100);
 }
 
+void setRelayOutput(bool on) {
+  relayState = on;
+  latest.relayOn = on;
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? (on ? LOW : HIGH) : (on ? HIGH : LOW));
+}
+
+bool checkI2CAddress(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return (Wire.endTransmission() == 0);
+}
+
 String getISOTimestamp() {
+  // 1. Prioritaskan waktu NTP bila sudah sinkron
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 200)) {
+  if (getLocalTime(&timeinfo, 50) && timeinfo.tm_year > (2020 - 1900)) {
+    if (rtcOk && !rtcSyncedFromNtp) {
+      rtc.adjust(DateTime(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+                          timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec));
+      rtcSyncedFromNtp = true;
+      Serial.println("[RTC] Disinkronkan dengan waktu NTP (UTC).");
+    }
     char buffer[30];
     strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
     return String(buffer);
   }
+
+  // 2. Gunakan RTC DS3231 (sangat berguna saat memakai SIM7600 tanpa WiFi/NTP)
+  if (rtcOk) {
+    DateTime now = rtc.now();
+    if (now.year() >= 2020 && now.year() <= 2099) {
+      char buffer[30];
+      snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+               now.year(), now.month(), now.day(),
+               now.hour(), now.minute(), now.second());
+      return String(buffer);
+    }
+  }
+
+  // 3. Fallback uptime
   return String(millis());
 }
 
+String getFormattedClock() {
+  if (rtcOk) {
+    DateTime now = rtc.now();
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%02d/%02d/%04d %02d:%02d:%02d",
+             now.day(), now.month(), now.year(),
+             now.hour(), now.minute(), now.second());
+    return String(buf);
+  }
+  return "Uptime " + String(millis() / 1000) + "s";
+}
+
+// --- NVS PERSISTENCE ---
 void loadConfig() {
   prefs.begin("atamagri-gh", true);
   cfg.deviceId        = prefs.getString("deviceId", "ESP32-GH-001");
@@ -120,12 +239,17 @@ void loadConfig() {
   cfg.soilWetMax      = prefs.getInt("soilWetMax", 75);
   cfg.tempMax         = prefs.getInt("tempMax", 35);
   cfg.humMax          = prefs.getInt("humMax", 85);
+  cfg.netMode         = prefs.getString("netMode", "auto");
+  cfg.simApn          = prefs.getString("simApn", "internet");
+  cfg.simUser         = prefs.getString("simUser", "");
+  cfg.simPass         = prefs.getString("simPass", "");
   cfg.staSsid         = prefs.getString("staSsid", "");
   cfg.staPass         = prefs.getString("staPass", "");
   cfg.cloudEnabled    = prefs.getBool("cloudEn", true);
   cfg.cloudUrl        = prefs.getString("cloudUrl", "https://www.atamagri.app/api/iot/sensor-data");
-  cfg.cloudIntervalMs = prefs.getULong("cloudInt", 15000);
+  cfg.cloudIntervalMs = prefs.getULong("cloudInt", 30000);
   cfg.configVersion   = prefs.getInt("cfgVer", 0);
+  cfg.relayAuto       = prefs.getBool("relayAuto", false);
   prefs.end();
 }
 
@@ -145,27 +269,40 @@ void saveConfig() {
   prefs.putInt("soilWetMax", cfg.soilWetMax);
   prefs.putInt("tempMax", cfg.tempMax);
   prefs.putInt("humMax", cfg.humMax);
+  prefs.putString("netMode", cfg.netMode);
+  prefs.putString("simApn", cfg.simApn);
+  prefs.putString("simUser", cfg.simUser);
+  prefs.putString("simPass", cfg.simPass);
   prefs.putString("staSsid", cfg.staSsid);
   prefs.putString("staPass", cfg.staPass);
   prefs.putBool("cloudEn", cfg.cloudEnabled);
   prefs.putString("cloudUrl", cfg.cloudUrl);
   prefs.putULong("cloudInt", cfg.cloudIntervalMs);
   prefs.putInt("cfgVer", cfg.configVersion);
+  prefs.putBool("relayAuto", cfg.relayAuto);
   prefs.end();
 }
 
 void resetConfigToDefault() {
   String savedSsid = cfg.staSsid;
   String savedPass = cfg.staPass;
+  String savedApn  = cfg.simApn;
+  String savedUser = cfg.simUser;
+  String savedGprs = cfg.simPass;
+  String savedMode = cfg.netMode;
   cfg = GreenhouseConfig();
   cfg.staSsid = savedSsid;
   cfg.staPass = savedPass;
+  cfg.simApn  = savedApn;
+  cfg.simUser = savedUser;
+  cfg.simPass = savedGprs;
+  cfg.netMode = savedMode;
   saveConfig();
 }
 
+// --- WIFI STA ---
 void connectStaWiFi() {
   if (cfg.staSsid.length() == 0) {
-    lastCloudMsg = "WiFi Internet belum diatur";
     return;
   }
   Serial.println("[STA] Menghubungkan ke WiFi Internet: " + cfg.staSsid);
@@ -173,6 +310,93 @@ void connectStaWiFi() {
   lastStaRetryMs = millis();
 }
 
+// --- SIM7600G-H MODEM MANAGEMENT ---
+void powerOnSim7600() {
+  Serial.println("[SIM7600] Menyalakan modem via PWRKEY (GPIO " + String(SIM_PWRKEY) + ")...");
+  pinMode(SIM_RESET, OUTPUT);
+  digitalWrite(SIM_RESET, LOW);
+
+  pinMode(SIM_PWRKEY, OUTPUT);
+  digitalWrite(SIM_PWRKEY, LOW);
+  delay(100);
+  digitalWrite(SIM_PWRKEY, HIGH);
+  delay(1200);
+  digitalWrite(SIM_PWRKEY, LOW);
+  delay(3500);
+}
+
+void refreshSimStatus() {
+  if (!simModemReady) {
+    simGprsConnected = false;
+    simSignalCsq = 99;
+    return;
+  }
+  simSignalCsq = modem.getSignalQuality();
+  simGprsConnected = modem.isGprsConnected();
+  if (simGprsConnected && simOperator.length() == 0) {
+    simOperator = modem.getOperator();
+  }
+  if (simGprsConnected && simLocalIp.length() == 0) {
+    simLocalIp = modem.getLocalIP();
+  }
+}
+
+bool initAndConnectSim7600(bool doPowerPulse) {
+  lastSimRetryMs = millis();
+  if (cfg.netMode == "wifi") {
+    return false;
+  }
+
+  if (doPowerPulse) {
+    powerOnSim7600();
+  }
+
+  SerialAT.begin(SIM_BAUD, SERIAL_8N1, SIM_RX, SIM_TX);
+  delay(300);
+
+  Serial.println("[SIM7600] Mengecek respons AT modem...");
+  if (!modem.testAT(3000)) {
+    Serial.println("[SIM7600] Tidak ada respons AT, mencoba init/restart...");
+    if (!modem.init()) {
+      simModemReady = false;
+      simGprsConnected = false;
+      Serial.println("[SIM7600] Modem tidak terdeteksi. Cek daya (min 5V/2A), TX/RX, dan PWRKEY.");
+      return false;
+    }
+  } else {
+    modem.init();
+  }
+
+  simModemReady = true;
+  String info = modem.getModemInfo();
+  Serial.println("[SIM7600] Modem Info: " + info);
+
+  Serial.println("[SIM7600] Menunggu jaringan seluler...");
+  if (!modem.waitForNetwork(15000L)) {
+    simGprsConnected = false;
+    simSignalCsq = modem.getSignalQuality();
+    Serial.println("[SIM7600] Jaringan belum terdaftar (CSQ=" + String(simSignalCsq) + "). Cek kartu SIM & antena.");
+    return false;
+  }
+
+  simOperator = modem.getOperator();
+  simSignalCsq = modem.getSignalQuality();
+  Serial.println("[SIM7600] Terdaftar di: " + simOperator + " (CSQ=" + String(simSignalCsq) + ")");
+
+  Serial.println("[SIM7600] Menghubungkan GPRS/4G (APN: " + cfg.simApn + ")...");
+  if (!modem.gprsConnect(cfg.simApn.c_str(), cfg.simUser.c_str(), cfg.simPass.c_str())) {
+    simGprsConnected = false;
+    Serial.println("[SIM7600] Gagal konek GPRS/4G. Cek APN operator & kuota.");
+    return false;
+  }
+
+  simGprsConnected = true;
+  simLocalIp = modem.getLocalIP();
+  Serial.println("[SIM7600] 4G/GPRS Terhubung! IP: " + simLocalIp);
+  return true;
+}
+
+// --- REMOTE CLOUD CONFIG SYNC ---
 void applyRemoteCloudConfig(JsonObject remoteCfg) {
   if (remoteCfg.isNull()) return;
   int newVer = remoteCfg["version"] | cfg.configVersion;
@@ -197,11 +421,237 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
   Serial.println("[CLOUD] Remote config v" + String(cfg.configVersion) + " diterapkan & disimpan ke Flash!");
 }
 
-bool sendToCloud() {
-  if (!cfg.cloudEnabled || cfg.cloudUrl.length() == 0) {
-    lastCloudMsg = "Cloud sync nonaktif";
+// --- BUILD TELEMETRY JSON (Matches /api/iot/sensor-data) ---
+String buildTelemetryPayload(const char* transportName) {
+  StaticJsonDocument<768> doc;
+  doc["device_id"] = cfg.deviceId;
+  doc["timestamp"] = getISOTimestamp();
+  doc["config_version"] = cfg.configVersion;
+  doc["soil_moisture_1"] = latest.soil1;
+  doc["soil_moisture_2"] = latest.soil2;
+  doc["soil_moisture_3"] = latest.soil3;
+  doc["soil_moisture"] = latest.soilAvg;
+  doc["soil_adc_1"] = latest.adc1;
+  doc["soil_adc_2"] = latest.adc2;
+  doc["soil_adc_3"] = latest.adc3;
+
+  if (latest.dhtValid) {
+    doc["temperature_C"] = latest.tempC;
+    doc["humidity_"] = latest.humPct;
+  }
+  if (latest.luxValid) {
+    doc["light_lux"] = latest.lux;
+  }
+  if (latest.inaValid) {
+    doc["sol_voltage_V"] = latest.busVoltageV;
+    doc["sol_current_mA"] = latest.currentMa;
+    doc["sol_power_W"] = latest.powerW;
+  }
+  doc["relay_on"] = latest.relayOn;
+  doc["net_mode"] = transportName;
+  if (simModemReady && simSignalCsq != 99) {
+    doc["sim_csq"] = simSignalCsq;
+  }
+  if (simOperator.length() > 0) {
+    doc["sim_operator"] = simOperator;
+  }
+
+  String body;
+  serializeJson(doc, body);
+  return body;
+}
+
+// --- URL PARSER & CHUNKED DECODER FOR SIM7600 HTTPS ---
+struct ParsedUrl {
+  bool valid;
+  bool isHttps;
+  String host;
+  uint16_t port;
+  String path;
+};
+
+ParsedUrl parseHttpUrl(const String& url) {
+  ParsedUrl u = {false, false, "", 80, "/"};
+  String rest = url;
+  rest.trim();
+
+  if (rest.startsWith("https://")) {
+    u.isHttps = true;
+    u.port = 443;
+    rest = rest.substring(8);
+  } else if (rest.startsWith("http://")) {
+    u.isHttps = false;
+    u.port = 80;
+    rest = rest.substring(7);
+  } else {
+    return u;
+  }
+
+  int slashIdx = rest.indexOf('/');
+  String hostPort = (slashIdx >= 0) ? rest.substring(0, slashIdx) : rest;
+  u.path = (slashIdx >= 0) ? rest.substring(slashIdx) : "/";
+
+  int colonIdx = hostPort.indexOf(':');
+  if (colonIdx >= 0) {
+    u.host = hostPort.substring(0, colonIdx);
+    u.port = hostPort.substring(colonIdx + 1).toInt();
+  } else {
+    u.host = hostPort;
+  }
+
+  u.valid = (u.host.length() > 0 && u.port > 0);
+  return u;
+}
+
+String decodeChunkedBody(const String& raw) {
+  String out;
+  int pos = 0;
+  int len = raw.length();
+  while (pos < len) {
+    int lineEnd = raw.indexOf("\r\n", pos);
+    if (lineEnd < 0) break;
+    String sizeStr = raw.substring(pos, lineEnd);
+    int semi = sizeStr.indexOf(';');
+    if (semi >= 0) sizeStr = sizeStr.substring(0, semi);
+    sizeStr.trim();
+    long chunkSize = strtol(sizeStr.c_str(), nullptr, 16);
+    if (chunkSize <= 0) break;
+    pos = lineEnd + 2;
+    if (pos + chunkSize > len) {
+      out += raw.substring(pos);
+      break;
+    }
+    out += raw.substring(pos, pos + chunkSize);
+    pos += chunkSize + 2; // skip trailing \r\n
+  }
+  return out;
+}
+
+bool sendToCloudViaSim(const String& body) {
+  if (!simModemReady || !modem.isGprsConnected()) {
+    simGprsConnected = false;
+    lastCloudHttpCode = -10;
+    lastCloudMsg = "SIM7600 GPRS belum terhubung";
     return false;
   }
+
+  String targetUrl = cfg.cloudUrl;
+  for (int hop = 0; hop < 3; hop++) {
+    ParsedUrl u = parseHttpUrl(targetUrl);
+    if (!u.valid) {
+      lastCloudHttpCode = -11;
+      lastCloudMsg = "URL Cloud tidak valid";
+      return false;
+    }
+
+    sslClient.stop();
+    sslClient.setInsecure();
+    sslClient.setBufferSizes(4096, 1024);
+    sslClient.setClient(&gsmClient, u.isHttps);
+
+    Serial.println("[SIM7600] Menghubungi " + u.host + ":" + String(u.port) + u.path);
+    if (!sslClient.connect(u.host.c_str(), u.port)) {
+      lastCloudHttpCode = -12;
+      lastCloudMsg = "SIM7600 gagal konek TLS/TCP";
+      Serial.println("[SIM7600] Koneksi gagal ke " + u.host);
+      sslClient.stop();
+      return false;
+    }
+
+    String req;
+    req.reserve(body.length() + 280);
+    req += "POST " + u.path + " HTTP/1.1\r\n";
+    req += "Host: " + u.host + "\r\n";
+    req += "User-Agent: Atamagri-ESP32-SIM7600/1.0\r\n";
+    req += "Content-Type: application/json\r\n";
+    req += "Accept: application/json\r\n";
+    req += "Accept-Encoding: identity\r\n";
+    req += "Connection: close\r\n";
+    req += "Content-Length: " + String(body.length()) + "\r\n\r\n";
+    req += body;
+
+    sslClient.print(req);
+
+    // Baca respons HTTP dengan timeout 12 detik
+    unsigned long startMs = millis();
+    String rawResp;
+    rawResp.reserve(1024);
+    while (millis() - startMs < 12000) {
+      while (sslClient.available()) {
+        char c = sslClient.read();
+        if (rawResp.length() < 4096) rawResp += c;
+        startMs = millis(); // reset idle timeout saat data masuk
+      }
+      if (!sslClient.connected() && !sslClient.available()) break;
+      delay(10);
+    }
+    sslClient.stop();
+
+    int statusEnd = rawResp.indexOf("\r\n");
+    if (statusEnd < 0) {
+      lastCloudHttpCode = -13;
+      lastCloudMsg = "SIM7600 timeout respons";
+      return false;
+    }
+
+    String statusLine = rawResp.substring(0, statusEnd);
+    int sp1 = statusLine.indexOf(' ');
+    int httpCode = (sp1 > 0) ? statusLine.substring(sp1 + 1).toInt() : -14;
+    lastCloudHttpCode = httpCode;
+
+    int hdrEnd = rawResp.indexOf("\r\n\r\n");
+    String headers = (hdrEnd > 0) ? rawResp.substring(statusEnd + 2, hdrEnd) : "";
+    String respBody = (hdrEnd > 0) ? rawResp.substring(hdrEnd + 4) : "";
+
+    // Tangani redirect (301/302/307/308)
+    if (httpCode == 301 || httpCode == 302 || httpCode == 307 || httpCode == 308) {
+      String lowerHdr = headers;
+      lowerHdr.toLowerCase();
+      int locPos = lowerHdr.indexOf("location:");
+      if (locPos >= 0) {
+        int locEnd = headers.indexOf("\r\n", locPos);
+        String newLoc = (locEnd > 0)
+                            ? headers.substring(locPos + 9, locEnd)
+                            : headers.substring(locPos + 9);
+        newLoc.trim();
+        if (newLoc.startsWith("/")) {
+          newLoc = String(u.isHttps ? "https://" : "http://") + u.host + newLoc;
+        }
+        Serial.println("[SIM7600] Redirect " + String(httpCode) + " -> " + newLoc);
+        targetUrl = newLoc;
+        continue;
+      }
+    }
+
+    String lowerHdr = headers;
+    lowerHdr.toLowerCase();
+    if (lowerHdr.indexOf("transfer-encoding: chunked") >= 0) {
+      respBody = decodeChunkedBody(respBody);
+    }
+    respBody.trim();
+
+    if (httpCode == 200) {
+      lastCloudTransport = "SIM7600 4G";
+      lastCloudMsg = "Terkirim via SIM7600 (HTTP 200)";
+      Serial.println("[CLOUD/SIM] OK: " + respBody);
+      StaticJsonDocument<1024> respDoc;
+      if (!deserializeJson(respDoc, respBody) && respDoc.containsKey("config")) {
+        applyRemoteCloudConfig(respDoc["config"].as<JsonObject>());
+      }
+      return true;
+    } else {
+      lastCloudMsg = "SIM7600 Gagal (HTTP " + String(httpCode) + ")";
+      Serial.println("[CLOUD/SIM] Error HTTP " + String(httpCode) + ": " + respBody);
+      return false;
+    }
+  }
+
+  lastCloudHttpCode = -15;
+  lastCloudMsg = "SIM7600 terlalu banyak redirect";
+  return false;
+}
+
+bool sendToCloudViaWiFi(const String& body) {
   if (WiFi.status() != WL_CONNECTED) {
     lastCloudHttpCode = -1;
     lastCloudMsg = "WiFi Internet belum terhubung";
@@ -227,32 +677,14 @@ bool sendToCloud() {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(8000);
 
-  StaticJsonDocument<512> doc;
-  doc["device_id"] = cfg.deviceId;
-  doc["timestamp"] = getISOTimestamp();
-  doc["config_version"] = cfg.configVersion;
-  doc["soil_moisture_1"] = latest.soil1;
-  doc["soil_moisture_2"] = latest.soil2;
-  doc["soil_moisture_3"] = latest.soil3;
-  doc["soil_moisture"] = latest.soilAvg;
-  doc["soil_adc_1"] = latest.adc1;
-  doc["soil_adc_2"] = latest.adc2;
-  doc["soil_adc_3"] = latest.adc3;
-  if (latest.dhtValid) {
-    doc["temperature_C"] = latest.tempC;
-    doc["humidity_"] = latest.humPct;
-  }
-
-  String body;
-  serializeJson(doc, body);
-
   int code = http.POST(body);
   lastCloudHttpCode = code;
 
   if (code == 200) {
     String resp = http.getString();
-    lastCloudMsg = "Terkirim (HTTP 200)";
-    Serial.println("[CLOUD] OK: " + resp);
+    lastCloudTransport = "WiFi STA";
+    lastCloudMsg = "Terkirim via WiFi (HTTP 200)";
+    Serial.println("[CLOUD/WIFI] OK: " + resp);
 
     StaticJsonDocument<1024> respDoc;
     if (!deserializeJson(respDoc, resp) && respDoc.containsKey("config")) {
@@ -261,13 +693,54 @@ bool sendToCloud() {
     http.end();
     return true;
   } else {
-    lastCloudMsg = "Gagal (HTTP " + String(code) + ")";
-    Serial.println("[CLOUD] Error HTTP " + String(code) + ": " + http.errorToString(code));
+    lastCloudMsg = "WiFi Gagal (HTTP " + String(code) + ")";
+    Serial.println("[CLOUD/WIFI] Error HTTP " + String(code) + ": " + http.errorToString(code));
     http.end();
     return false;
   }
 }
 
+bool sendToCloud() {
+  if (!cfg.cloudEnabled || cfg.cloudUrl.length() == 0) {
+    lastCloudMsg = "Cloud sync nonaktif";
+    return false;
+  }
+
+  bool wifiReady = (WiFi.status() == WL_CONNECTED);
+  bool simReady = simModemReady && simGprsConnected;
+
+  if (cfg.netMode == "sim") {
+    if (!simReady) {
+      lastCloudHttpCode = -10;
+      lastCloudMsg = "Mode SIM: GPRS belum terhubung";
+      return false;
+    }
+    return sendToCloudViaSim(buildTelemetryPayload("sim7600"));
+  }
+
+  if (cfg.netMode == "wifi") {
+    if (!wifiReady) {
+      lastCloudHttpCode = -1;
+      lastCloudMsg = "Mode WiFi: STA belum terhubung";
+      return false;
+    }
+    return sendToCloudViaWiFi(buildTelemetryPayload("wifi"));
+  }
+
+  // Mode "auto": prioritaskan SIM7600 jika GPRS aktif, atau WiFi STA jika tersedia
+  if (wifiReady) {
+    if (sendToCloudViaWiFi(buildTelemetryPayload("wifi"))) return true;
+  }
+  if (simReady) {
+    return sendToCloudViaSim(buildTelemetryPayload("sim7600"));
+  }
+
+  lastCloudHttpCode = -1;
+  lastCloudMsg = "Offline (WiFi & SIM7600 belum terhubung)";
+  return false;
+}
+
+// --- SENSOR READING & RELAY CONTROL ---
 void readSensors() {
   int adc1 = analogRead(PIN_SOIL_1);
   int adc2 = analogRead(PIN_SOIL_2);
@@ -280,12 +753,53 @@ void readSensors() {
 
   float t = dht.readTemperature();
   float h = dht.readHumidity();
-  bool ok = !(isnan(t) || isnan(h));
-  if (!ok) {
+  bool dOk = !(isnan(t) || isnan(h));
+  if (!dOk) {
     t = 0; h = 0;
   } else {
     t = round(t * 10.0f) / 10.0f;
     h = round(h * 10.0f) / 10.0f;
+  }
+
+  float lux = 0.0f;
+  bool lOk = false;
+  if (bh1750Ok) {
+    float rawLux = lightMeter.readLightLevel();
+    if (!isnan(rawLux) && rawLux >= 0.0f) {
+      lux = round(rawLux * 10.0f) / 10.0f;
+      lOk = true;
+    }
+  }
+
+  float busV = 0.0f, currMa = 0.0f, pwrW = 0.0f;
+  bool iOk = false;
+  if (ina219Ok) {
+    busV = ina219.getBusVoltage_V();
+    currMa = ina219.getCurrent_mA();
+    if (!isnan(busV) && !isnan(currMa)) {
+      if (busV < 0) busV = 0;
+      if (currMa < 0) currMa = 0;
+      busV = round(busV * 100.0f) / 100.0f;
+      currMa = round(currMa * 10.0f) / 10.0f;
+      pwrW = round(((busV * currMa) / 1000.0f) * 100.0f) / 100.0f;
+      iOk = true;
+    }
+  }
+
+  uint32_t unixTs = 0;
+  if (rtcOk) {
+    unixTs = rtc.now().unixtime();
+  }
+
+  // Kontrol otomatis relay dengan histeresis (jika mode auto aktif)
+  if (cfg.relayAuto) {
+    if (avg < cfg.soilDryMin && !relayState) {
+      setRelayOutput(true);
+      Serial.println("[RELAY] AUTO ON (Rata-rata tanah " + String(avg, 1) + "% < " + String(cfg.soilDryMin) + "%)");
+    } else if (avg >= cfg.soilWetMax && relayState) {
+      setRelayOutput(false);
+      Serial.println("[RELAY] AUTO OFF (Rata-rata tanah " + String(avg, 1) + "% >= " + String(cfg.soilWetMax) + "%)");
+    }
   }
 
   latest.uptimeSec = millis() / 1000;
@@ -294,21 +808,79 @@ void readSensors() {
   latest.soilAvg = avg;
   latest.tempC = t;
   latest.humPct = h;
-  latest.dhtValid = ok;
+  latest.dhtValid = dOk;
+  latest.lux = lux;
+  latest.luxValid = lOk;
+  latest.busVoltageV = busV;
+  latest.currentMa = currMa;
+  latest.powerW = pwrW;
+  latest.inaValid = iOk;
+  latest.relayOn = relayState;
+  latest.rtcUnix = unixTs;
 
   historyBuf[historyHead] = latest;
   historyHead = (historyHead + 1) % HISTORY_SIZE;
   if (historyCount < HISTORY_SIZE) historyCount++;
 
-  Serial.print("S1: "); Serial.print(adc1); Serial.print(" ("); Serial.print(s1); Serial.print("%) | ");
-  Serial.print("S2: "); Serial.print(adc2); Serial.print(" ("); Serial.print(s2); Serial.print("%) | ");
-  Serial.print("S3: "); Serial.print(adc3); Serial.print(" ("); Serial.print(s3); Serial.println("%)");
-  Serial.print("Suhu: "); Serial.print(t, 1); Serial.print(" C | Lembab: ");
-  Serial.print(h, 1); Serial.print("% | STA: ");
-  Serial.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline");
+  // Serial Monitor Log
   Serial.println("-------------------------------------------------");
+  Serial.println("Waktu  : " + getFormattedClock());
+  Serial.print("Tanah  : S1="); Serial.print(s1); Serial.print("% ("); Serial.print(adc1); Serial.print(") ");
+  Serial.print("S2="); Serial.print(s2); Serial.print("% ("); Serial.print(adc2); Serial.print(") ");
+  Serial.print("S3="); Serial.print(s3); Serial.print("% ("); Serial.print(adc3); Serial.println(")");
+  Serial.print("Udara  : "); Serial.print(t, 1); Serial.print(" C | Lembab: "); Serial.print(h, 1); Serial.println("%");
+  Serial.print("Cahaya : "); Serial.print(lux, 1); Serial.print(" lux | Daya: ");
+  Serial.print(busV, 2); Serial.print("V @ "); Serial.print(currMa, 1); Serial.print("mA (");
+  Serial.print(pwrW, 2); Serial.println("W)");
+  Serial.print("Status : Relay="); Serial.print(relayState ? "ON" : "OFF");
+  Serial.print(" | SIM="); Serial.print(simGprsConnected ? ("4G CSQ:" + String(simSignalCsq)) : "Offline");
+  Serial.print(" | WiFi="); Serial.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline");
 }
 
+void updateLcdDisplay() {
+  if (!lcdOk) return;
+  lcd.clear();
+  if (lcdPage == 0) {
+    lcd.setCursor(0, 0);
+    lcd.print("T:"); lcd.print(latest.soil1); lcd.print(",");
+    lcd.print(latest.soil2); lcd.print(","); lcd.print(latest.soil3); lcd.print("%");
+    lcd.setCursor(0, 1);
+    lcd.print("S:"); lcd.print(latest.tempC, 1); lcd.print("C H:");
+    lcd.print(latest.humPct, 0); lcd.print("%");
+  } else if (lcdPage == 1) {
+    lcd.setCursor(0, 0);
+    if (rtcOk) {
+      DateTime now = rtc.now();
+      char tbuf[17];
+      snprintf(tbuf, sizeof(tbuf), "Jam: %02d:%02d:%02d", now.hour(), now.minute(), now.second());
+      lcd.print(tbuf);
+    } else {
+      lcd.print("Up: "); lcd.print(latest.uptimeSec); lcd.print("s");
+    }
+    lcd.setCursor(0, 1);
+    lcd.print("Lux: "); lcd.print(latest.lux, 0); lcd.print(" lx");
+  } else if (lcdPage == 2) {
+    lcd.setCursor(0, 0);
+    lcd.print("Teg: "); lcd.print(latest.busVoltageV, 2); lcd.print(" V");
+    lcd.setCursor(0, 1);
+    lcd.print("Arus: "); lcd.print(latest.currentMa, 1); lcd.print(" mA");
+  } else {
+    lcd.setCursor(0, 0);
+    if (simGprsConnected) {
+      lcd.print("4G OK CSQ:"); lcd.print(simSignalCsq);
+    } else if (WiFi.status() == WL_CONNECTED) {
+      lcd.print("WiFi Connected");
+    } else {
+      lcd.print("Net: Offline");
+    }
+    lcd.setCursor(0, 1);
+    lcd.print("Rly:"); lcd.print(relayState ? "ON " : "OFF");
+    lcd.print(" C:"); lcd.print(lastCloudHttpCode == 200 ? "OK" : String(lastCloudHttpCode));
+  }
+  lcdPage = (lcdPage + 1) % 4;
+}
+
+// --- LOCAL REST API ---
 void sendCorsHeaders() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -327,17 +899,22 @@ void fillConfigJson(JsonObject c) {
   c["soil_wet_max"] = cfg.soilWetMax;
   c["temp_max"] = cfg.tempMax;
   c["humidity_max"] = cfg.humMax;
+  c["net_mode"] = cfg.netMode;
+  c["sim_apn"] = cfg.simApn;
+  c["sim_user"] = cfg.simUser;
+  c["sim_pass_set"] = cfg.simPass.length() > 0;
   c["sta_ssid"] = cfg.staSsid;
   c["sta_pass_set"] = cfg.staPass.length() > 0;
   c["cloud_enabled"] = cfg.cloudEnabled;
   c["cloud_url"] = cfg.cloudUrl;
   c["cloud_interval_ms"] = cfg.cloudIntervalMs;
   c["config_version"] = cfg.configVersion;
+  c["relay_auto"] = cfg.relayAuto;
 }
 
 void handleApiSensorData() {
   sendCorsHeaders();
-  DynamicJsonDocument doc(4096);
+  DynamicJsonDocument doc(5120);
   doc["success"] = true;
   doc["device_id"] = cfg.deviceId;
   doc["ap_ssid"] = AP_SSID;
@@ -345,8 +922,15 @@ void handleApiSensorData() {
   doc["clients"] = WiFi.softAPgetStationNum();
   doc["sta_connected"] = (WiFi.status() == WL_CONNECTED);
   doc["sta_ip"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+  doc["sim_ready"] = simModemReady;
+  doc["sim_connected"] = simGprsConnected;
+  doc["sim_csq"] = simSignalCsq;
+  doc["sim_operator"] = simOperator;
+  doc["sim_ip"] = simLocalIp;
   doc["cloud_http"] = lastCloudHttpCode;
   doc["cloud_msg"] = lastCloudMsg;
+  doc["cloud_transport"] = lastCloudTransport;
+  doc["clock"] = getFormattedClock();
 
   JsonObject cur = doc.createNestedObject("latest");
   cur["uptime_s"] = latest.uptimeSec;
@@ -360,6 +944,13 @@ void handleApiSensorData() {
   cur["soil_adc_1"] = latest.adc1;
   cur["soil_adc_2"] = latest.adc2;
   cur["soil_adc_3"] = latest.adc3;
+  cur["light_lux"] = latest.lux;
+  cur["lux_valid"] = latest.luxValid;
+  cur["sol_voltage_V"] = latest.busVoltageV;
+  cur["sol_current_mA"] = latest.currentMa;
+  cur["sol_power_W"] = latest.powerW;
+  cur["ina_valid"] = latest.inaValid;
+  cur["relay_on"] = latest.relayOn;
 
   JsonArray hist = doc.createNestedArray("history");
   int startIdx = (historyCount == HISTORY_SIZE) ? historyHead : 0;
@@ -373,6 +964,7 @@ void handleApiSensorData() {
     item["s2"] = historyBuf[idx].soil2;
     item["s3"] = historyBuf[idx].soil3;
     item["sa"] = historyBuf[idx].soilAvg;
+    item["lx"] = historyBuf[idx].lux;
   }
 
   fillConfigJson(doc.createNestedObject("config"));
@@ -384,7 +976,7 @@ void handleApiSensorData() {
 
 void handleApiGetConfig() {
   sendCorsHeaders();
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<1536> doc;
   doc["success"] = true;
   fillConfigJson(doc.createNestedObject("config"));
   String out;
@@ -399,13 +991,14 @@ void handleApiPostConfig() {
     return;
   }
 
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<1536> doc;
   if (deserializeJson(doc, server.arg("plain"))) {
     server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}");
     return;
   }
 
   bool wifiChanged = false;
+  bool simChanged = false;
 
   if (doc.containsKey("device_id"))    cfg.deviceId = doc["device_id"].as<String>();
   if (doc.containsKey("label_1"))      cfg.label1 = doc["label_1"].as<String>();
@@ -421,6 +1014,38 @@ void handleApiPostConfig() {
   if (doc.containsKey("soil_wet_max")) cfg.soilWetMax = constrain(doc["soil_wet_max"].as<int>(), 0, 100);
   if (doc.containsKey("temp_max"))     cfg.tempMax = constrain(doc["temp_max"].as<int>(), 0, 80);
   if (doc.containsKey("humidity_max")) cfg.humMax = constrain(doc["humidity_max"].as<int>(), 0, 100);
+  if (doc.containsKey("relay_auto"))   cfg.relayAuto = doc["relay_auto"].as<bool>();
+
+  if (doc.containsKey("net_mode")) {
+    String nm = doc["net_mode"].as<String>();
+    if (nm == "auto" || nm == "sim" || nm == "wifi") {
+      if (nm != cfg.netMode) {
+        cfg.netMode = nm;
+        simChanged = true;
+      }
+    }
+  }
+  if (doc.containsKey("sim_apn")) {
+    String apn = doc["sim_apn"].as<String>();
+    if (apn.length() > 0 && apn != cfg.simApn) {
+      cfg.simApn = apn;
+      simChanged = true;
+    }
+  }
+  if (doc.containsKey("sim_user")) {
+    String u = doc["sim_user"].as<String>();
+    if (u != cfg.simUser) {
+      cfg.simUser = u;
+      simChanged = true;
+    }
+  }
+  if (doc.containsKey("sim_pass")) {
+    String p = doc["sim_pass"].as<String>();
+    if (p.length() > 0 && p != cfg.simPass) {
+      cfg.simPass = p;
+      simChanged = true;
+    }
+  }
 
   if (doc.containsKey("sta_ssid")) {
     String newSsid = doc["sta_ssid"].as<String>();
@@ -447,13 +1072,43 @@ void handleApiPostConfig() {
   }
 
   saveConfig();
-  if (wifiChanged) {
-    connectStaWiFi();
+  if (wifiChanged) connectStaWiFi();
+  if (simChanged && cfg.netMode != "wifi") {
+    forceSimReconnect = true;
   }
 
-  StaticJsonDocument<1024> resp;
+  StaticJsonDocument<1536> resp;
   resp["success"] = true;
   fillConfigJson(resp.createNestedObject("config"));
+  String out;
+  serializeJson(resp, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiRelay() {
+  sendCorsHeaders();
+  if (!server.hasArg("plain")) {
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"Empty body\"}");
+    return;
+  }
+  StaticJsonDocument<256> doc;
+  if (deserializeJson(doc, server.arg("plain"))) {
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}");
+    return;
+  }
+  if (doc.containsKey("auto")) {
+    cfg.relayAuto = doc["auto"].as<bool>();
+    saveConfig();
+  }
+  if (doc.containsKey("on")) {
+    cfg.relayAuto = false;
+    setRelayOutput(doc["on"].as<bool>());
+    saveConfig();
+  }
+  StaticJsonDocument<256> resp;
+  resp["success"] = true;
+  resp["relay_on"] = relayState;
+  resp["relay_auto"] = cfg.relayAuto;
   String out;
   serializeJson(resp, out);
   server.send(200, "application/json", out);
@@ -472,65 +1127,90 @@ void handleApiCloudTest() {
   resp["success"] = ok;
   resp["http_code"] = lastCloudHttpCode;
   resp["message"] = lastCloudMsg;
+  resp["transport"] = lastCloudTransport;
   String out;
   serializeJson(resp, out);
   server.send(200, "application/json", out);
 }
 
-// --- EMBEDDED OFFLINE DASHBOARD HTML ---
+// --- EMBEDDED OFFLINE DASHBOARD HTML (Atamagri Botanical Field Instrument) ---
 const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="id">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Atamagri Greenhouse — ESP32 Local &amp; Cloud</title>
+<title>Atamagri Greenhouse | Lokal</title>
 <style>
-  :root{--bg:#f8fafc;--card:#fff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--green:#059669;--green-soft:#ecfdf5;--red:#dc2626;--blue:#2563eb;--amber:#d97706}
-  *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-  body{background:var(--bg);color:var(--text);padding-bottom:40px}
-  header{background:#fff;border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
-  .wrap{max-width:1080px;margin:0 auto;padding:16px}
-  .hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+  :root{
+    --bg:#F4F1E7;--card:#FFFFFF;--sub:#ECE8DC;--border:#DFDACE;
+    --fg:#173822;--muted:#4E6254;--brand:#1F4D2E;--accent:#3B7A20;
+    --sun:#F7E69B;--sun-ink:#5C4706;--danger:#B42318;--water:#1D5A8A;--warn:#9A5B04;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+  body{background:var(--bg);color:var(--fg);padding-bottom:36px;font-variant-numeric:tabular-nums}
+  h1,h2{font-family:Georgia,'Times New Roman',serif;font-weight:700;color:var(--fg)}
+  header{background:rgba(244,241,231,.96);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
+  .wrap{max-width:1040px;margin:0 auto;padding:14px 16px}
+  .hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
   .brand{display:flex;align-items:center;gap:10px}
-  .logo{width:38px;height:38px;border-radius:10px;background:var(--green);color:#fff;display:grid;place-items:center;font-weight:800;font-size:18px}
-  .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;padding:5px 11px;border-radius:999px;background:var(--green-soft);color:var(--green)}
-  .dot{width:8px;height:8px;border-radius:50%;background:var(--green)}
-  .tabs{display:flex;gap:8px;margin:16px 0;border-bottom:1px solid var(--border);padding-bottom:12px}
-  .btn{border:1px solid var(--border);background:#fff;color:var(--text);padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer}
-  .btn.primary{background:var(--green);border-color:var(--green);color:#fff}
-  .btn.sm{padding:5px 10px;font-size:12px}
-  .btn:hover{opacity:.9}
-  .sec-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:18px 0 10px}
+  .logo{width:38px;height:38px;border-radius:10px;background:var(--brand);display:grid;place-items:center;flex-shrink:0}
+  .status-pill{display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 12px;border-radius:10px;background:#E8F3E5;color:#2E6F24;border:1px solid #C5DFBE;font-size:12px;font-weight:600}
+  .tabs{display:inline-flex;gap:4px;padding:4px;border-radius:12px;background:var(--sub);border:1px solid var(--border);margin:14px 0}
+  .tab{border:none;background:transparent;color:var(--muted);min-height:40px;padding:0 16px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+  .tab.on{background:#fff;color:var(--fg)}
+  .btn{border:1px solid var(--border);background:#fff;color:var(--fg);min-height:42px;padding:0 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+  .btn.pri{background:var(--brand);border-color:var(--brand);color:#fff}
+  .btn.dan{background:#FDECEB;border-color:#F5C2BE;color:var(--danger)}
+  .btn.sm{min-height:36px;padding:0 11px;font-size:12px}
+  .btn:focus-visible,.tab:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
   .grid{display:grid;gap:14px}
-  .g2{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
-  .g4{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
-  .g3{grid-template-columns:repeat(auto-fit,minmax(270px,1fr))}
-  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px}
-  .card.avg{background:var(--green-soft);border-color:#a7f3d0}
-  .card-h{display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:600;color:var(--muted);margin-bottom:8px}
-  .val{font-size:30px;font-weight:800;letter-spacing:-.02em}
-  .badge{font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px}
-  .b-ok{background:#dcfce7;color:#166534}
-  .b-dry{background:#fee2e2;color:#991b1b}
-  .b-wet{background:#dbeafe;color:#1e40af}
-  .b-warn{background:#fef3c7;color:#92400e}
-  .bar{height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:10px 0 8px}
-  .bar > div{height:100%;transition:width .3s}
+  .hero-g{grid-template-columns:1.35fr 1fr}
+  .g3{grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+  .g2{grid-template-columns:repeat(auto-fit,minmax(270px,1fr))}
+  .g4{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
+  @media(max-width:780px){.hero-g{grid-template-columns:1fr}}
+  .hero{background:linear-gradient(125deg,#173822 0%,#1F4D2E 65%,#2D633A 100%);color:#fff;border-radius:16px;padding:18px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;border:1px solid #2A5638}
+  .hero-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+  .hero-body{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+  .gauge{position:relative;width:124px;height:124px;flex-shrink:0}
+  .gauge svg{width:100%;height:100%;transform:rotate(-225deg)}
+  .gauge-txt{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}
+  .gauge-val{font-size:28px;font-weight:700;line-height:1}
+  .gauge-lbl{font-size:11px;color:#D8E5D3;margin-top:4px}
+  .mini-grid{flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;min-width:190px}
+  .mini{background:rgba(255,255,255,.11);border:1px solid rgba(255,255,255,.16);border-radius:12px;padding:10px}
+  .mini-k{font-size:11px;color:#D8E5D3;display:flex;align-items:center;gap:4px}
+  .mini-v{font-size:18px;font-weight:700;margin-top:4px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px}
+  .card-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+  .sec-h{display:flex;justify-content:space-between;align-items:center;margin:20px 0 10px;gap:8px;flex-wrap:wrap}
+  .sec-h h2{font-size:15px;display:flex;align-items:center;gap:7px}
+  .val{font-size:28px;font-weight:700;line-height:1.1}
+  .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;padding:4px 8px;border-radius:7px}
+  .b-ok{background:#E8F3E5;color:#2E6F24}
+  .b-dry{background:#FDECEB;color:var(--danger)}
+  .b-wet{background:#E7F2FA;color:var(--water)}
+  .b-warn{background:#FEF4DE;color:var(--warn)}
+  .b-muted{background:var(--sub);color:var(--muted)}
+  .track{position:relative;height:11px;background:var(--sub);border-radius:6px;overflow:hidden;margin:10px 0 6px}
+  .band{position:absolute;top:0;bottom:0;background:rgba(59,122,32,.18);border-left:1px solid rgba(59,122,32,.45);border-right:1px solid rgba(59,122,32,.45)}
+  .fill{position:relative;height:100%;border-radius:6px;transition:width .25s ease-out}
   .meta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
-  .banner{background:#0f172a;color:#fff;border-radius:12px;padding:14px 16px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;font-size:13px}
-  .banner code{background:#1e293b;color:#34d399;padding:3px 8px;border-radius:6px;font-family:monospace}
+  .op-row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--sub);gap:8px}
+  .op-row:last-child{border-bottom:none;padding-bottom:0}
+  .bars{display:inline-flex;align-items:flex-end;gap:2.5px;height:14px}
+  .bars span{width:3.5px;border-radius:1px;background:#D5D0C3}
+  .bars span.on{background:var(--accent)}
   .field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
   .field label{font-size:12px;font-weight:600;color:var(--muted)}
-  .field input{padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:14px;width:100%}
-  .row{display:flex;gap:8px;align-items:center}
-  .toast{padding:11px 14px;border-radius:8px;margin-bottom:14px;font-size:13px;font-weight:600;display:none}
-  .toast.ok{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;display:block}
-  .toast.err{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;display:block}
-  svg.chart{width:100%;height:190px;display:block}
-  .legend{display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--muted);margin-top:6px}
-  .lg{display:inline-flex;align-items:center;gap:5px}
-  .sw{width:10px;height:10px;border-radius:3px;display:inline-block}
+  .field input,.field select{height:42px;padding:0 11px;border:1px solid var(--border);border-radius:10px;font-size:13px;width:100%;background:var(--bg);color:var(--fg)}
+  .field input:focus,.field select:focus{background:#fff}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .toast{padding:11px 14px;border-radius:12px;margin-bottom:12px;font-size:13px;font-weight:600;display:none}
+  .toast.ok{background:#E8F3E5;border:1px solid #B8D9B0;color:var(--brand);display:block}
+  .toast.err{background:#FDECEB;border:1px solid #F5C2BE;color:var(--danger);display:block}
+  svg.chart{width:100%;height:175px;display:block}
   .hidden{display:none}
 </style>
 </head>
@@ -538,160 +1218,223 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <header>
   <div class="wrap hdr">
     <div class="brand">
-      <div class="logo">A</div>
+      <div class="logo" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F7E69B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/></svg>
+      </div>
       <div>
-        <div style="font-weight:800;font-size:17px">Atamagri Greenhouse</div>
-        <div style="font-size:12px;color:var(--muted)">Hybrid ESP32: Local AP + Cloud (atamagri.app/gh)</div>
+        <h1 style="font-size:17px;line-height:1.15">Atamagri Greenhouse</h1>
+        <div style="font-size:11px;color:var(--muted)" id="hdrDev">ESP32-GH-001</div>
       </div>
     </div>
-    <div class="pill"><span class="dot"></span><span id="connStatus">Live • atamagri.gh</span></div>
+    <div class="row">
+      <span class="status-pill"><span id="connStatus">Lokal Aktif</span></span>
+      <button class="btn sm pri" onclick="testCloud()">Kirim Cloud</button>
+    </div>
   </div>
 </header>
 
 <div class="wrap">
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status"></div>
 
-  <div class="banner">
-    <div>
-      <div style="color:#34d399;font-size:11px;font-weight:700;text-transform:uppercase">WiFi Lokal &amp; Status Cloud Internet</div>
-      <div style="margin-top:4px">Lokal: <code>http://atamagri.gh</code> &nbsp; Cloud: <code>atamagri.app/gh</code></div>
-      <div style="margin-top:6px;font-size:12px;color:#cbd5e1">
-        WiFi Internet: <b id="staStatus">Belum diatur</b> &nbsp;|&nbsp; Cloud: <b id="cloudStatus">Belum mengirim</b>
-      </div>
-    </div>
-    <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-      <div><div style="color:#94a3b8;font-size:11px">Device ID</div><strong id="hdrDev">ESP32-GH-001</strong></div>
-      <div><div style="color:#94a3b8;font-size:11px">Uptime</div><strong id="hdrUp">0s</strong></div>
-      <button class="btn sm primary" onclick="testCloud()">Kirim ke Cloud</button>
-    </div>
+  <div class="tabs" role="tablist">
+    <button id="tMon" class="tab on" role="tab" onclick="switchTab('mon')">Pantau</button>
+    <button id="tCfg" class="tab" role="tab" onclick="switchTab('cfg')">Pengaturan</button>
   </div>
 
-  <div class="tabs">
-    <button id="tMon" class="btn primary" onclick="switchTab('mon')">Live Monitoring</button>
-    <button id="tCfg" class="btn" onclick="switchTab('cfg')">Konfigurasi, WiFi &amp; Kalibrasi</button>
-  </div>
-
-  <!-- TAB MONITORING -->
+  <!-- TAB PANTAU -->
   <div id="tabMon">
-    <div class="sec-title">Kondisi Udara (DHT22 • Pin 4)</div>
-    <div class="grid g2">
-      <div class="card">
-        <div class="card-h"><span>Suhu Udara</span><span id="tempBadge" class="badge b-ok">Normal</span></div>
-        <div class="val" id="valTemp">-- °C</div>
+    <div class="grid hero-g">
+      <!-- Hero Field Summary -->
+      <div class="hero">
+        <div class="hero-top">
+          <span id="ovBadge" class="badge b-ok">Optimal</span>
+          <span style="font-size:12px;color:#D8E5D3" id="hdrClk">--</span>
+        </div>
+        <div class="hero-body">
+          <div class="gauge">
+            <svg viewBox="0 0 128 128">
+              <circle cx="64" cy="64" r="52" fill="none" stroke="rgba(255,255,255,.18)" stroke-width="10" stroke-dasharray="245 327" stroke-linecap="round"/>
+              <circle id="gArc" cx="64" cy="64" r="52" fill="none" stroke="#A3E635" stroke-width="10" stroke-dasharray="0 327" stroke-linecap="round"/>
+            </svg>
+            <div class="gauge-txt">
+              <div class="gauge-val" id="vAvg">--%</div>
+              <div class="gauge-lbl">Rata-rata Tanah</div>
+            </div>
+          </div>
+          <div class="mini-grid">
+            <div class="mini">
+              <div class="mini-k">Suhu</div>
+              <div class="mini-v" id="valTemp">--°C</div>
+            </div>
+            <div class="mini">
+              <div class="mini-k">Lembab</div>
+              <div class="mini-v" id="valHum">--%</div>
+            </div>
+            <div class="mini">
+              <div class="mini-k">Cahaya</div>
+              <div class="mini-v" id="valLux">-- lx</div>
+            </div>
+          </div>
+        </div>
       </div>
+
+      <!-- Operational Unit Panel -->
       <div class="card">
-        <div class="card-h"><span>Kelembaban Udara</span><span id="humBadge" class="badge b-ok">Normal</span></div>
-        <div class="val" id="valHum">-- %</div>
+        <div class="op-row" style="padding-top:0">
+          <div class="row" style="gap:8px">
+            <span class="bars" id="sigBars"><span></span><span></span><span></span><span></span></span>
+            <div>
+              <div style="font-size:11px;color:var(--muted)">SIM7600 4G</div>
+              <strong style="font-size:13px" id="simStatus">Mencari...</strong>
+            </div>
+          </div>
+          <span class="badge b-muted" id="staStatus">WiFi Off</span>
+        </div>
+
+        <div class="op-row">
+          <div>
+            <div style="font-size:11px;color:var(--muted)">Daya (INA219)</div>
+            <strong style="font-size:15px" id="valVolt">-- V</strong>
+          </div>
+          <div style="text-align:right;font-size:12px;color:var(--muted)">
+            <div id="valCurr">-- mA</div>
+            <div id="valPwr">-- W</div>
+          </div>
+        </div>
+
+        <div class="op-row">
+          <div>
+            <div style="font-size:11px;color:var(--muted)">Pompa / Relay</div>
+            <span id="rlyBadge" class="badge b-muted" style="margin-top:4px">OFF</span>
+          </div>
+          <div class="row" style="gap:6px">
+            <button class="btn sm pri" onclick="setRelay(true)">ON</button>
+            <button class="btn sm dan" onclick="setRelay(false)">OFF</button>
+            <button id="btnAuto" class="btn sm" onclick="toggleAuto()">Auto</button>
+          </div>
+        </div>
+
+        <div class="op-row" style="font-size:12px;color:var(--muted)">
+          <span>Cloud</span>
+          <strong style="color:var(--fg)" id="cloudStatus">Belum mengirim</strong>
+        </div>
       </div>
     </div>
 
-    <div class="sec-title">Kelembaban Tanah (3 Titik Sensor)</div>
-    <div class="grid g4">
+    <div class="sec-h">
+      <h2>Kelembaban Tanah</h2>
+      <span style="font-size:12px;color:var(--muted)" id="targetRange">Ideal 30% - 75%</span>
+    </div>
+    <div class="grid g3">
       <div class="card">
-        <div class="card-h"><span id="lbl1">Soil Sensor 1</span><span id="bS1" class="badge b-ok">--</span></div>
-        <div class="val" id="vS1">--%</div>
-        <div class="bar"><div id="bar1" style="width:0%;background:var(--green)"></div></div>
-        <div class="meta"><span>ADC: <b id="adc1">--</b></span><span id="cal1">3200/1200</span></div>
+        <div class="card-h"><strong style="font-size:14px" id="lbl1">Zona 1</strong><span id="bS1" class="badge b-ok">--</span></div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <div class="val" id="vS1">--%</div>
+          <span style="font-size:12px;color:var(--muted)">ADC <b id="adc1">--</b></span>
+        </div>
+        <div class="track"><div id="band1" class="band"></div><div id="bar1" class="fill" style="width:0%;background:var(--accent)"></div></div>
       </div>
       <div class="card">
-        <div class="card-h"><span id="lbl2">Soil Sensor 2</span><span id="bS2" class="badge b-ok">--</span></div>
-        <div class="val" id="vS2">--%</div>
-        <div class="bar"><div id="bar2" style="width:0%;background:var(--green)"></div></div>
-        <div class="meta"><span>ADC: <b id="adc2">--</b></span><span id="cal2">3200/1200</span></div>
+        <div class="card-h"><strong style="font-size:14px" id="lbl2">Zona 2</strong><span id="bS2" class="badge b-ok">--</span></div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <div class="val" id="vS2">--%</div>
+          <span style="font-size:12px;color:var(--muted)">ADC <b id="adc2">--</b></span>
+        </div>
+        <div class="track"><div id="band2" class="band"></div><div id="bar2" class="fill" style="width:0%;background:var(--accent)"></div></div>
       </div>
       <div class="card">
-        <div class="card-h"><span id="lbl3">Soil Sensor 3</span><span id="bS3" class="badge b-ok">--</span></div>
-        <div class="val" id="vS3">--%</div>
-        <div class="bar"><div id="bar3" style="width:0%;background:var(--green)"></div></div>
-        <div class="meta"><span>ADC: <b id="adc3">--</b></span><span id="cal3">3200/1200</span></div>
-      </div>
-      <div class="card avg">
-        <div class="card-h"><span>Rata-rata Tanah</span><span id="bAvg" class="badge b-ok">--</span></div>
-        <div class="val" id="vAvg">--%</div>
-        <div class="bar"><div id="barAvg" style="width:0%;background:var(--green)"></div></div>
-        <div class="meta"><span id="targetRange">Target: 30% - 75%</span><span>3 Sensor</span></div>
+        <div class="card-h"><strong style="font-size:14px" id="lbl3">Zona 3</strong><span id="bS3" class="badge b-ok">--</span></div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <div class="val" id="vS3">--%</div>
+          <span style="font-size:12px;color:var(--muted)">ADC <b id="adc3">--</b></span>
+        </div>
+        <div class="track"><div id="band3" class="band"></div><div id="bar3" class="fill" style="width:0%;background:var(--accent)"></div></div>
       </div>
     </div>
 
-    <div class="sec-title">Grafik Tren Realtime (30 Pembacaan Terakhir)</div>
-    <div class="grid g2">
-      <div class="card">
-        <div class="card-h"><span>Suhu (°C) &amp; Kelembaban Udara (%)</span></div>
-        <svg id="chartAir" class="chart" viewBox="0 0 400 180"></svg>
-        <div class="legend">
-          <span class="lg"><span class="sw" style="background:#ef4444"></span>Suhu (°C)</span>
-          <span class="lg"><span class="sw" style="background:#3b82f6"></span>Lembab Udara (%)</span>
-        </div>
+    <div class="sec-h">
+      <h2>Grafik Tren</h2>
+      <div class="row" style="gap:4px">
+        <button id="chSoilBtn" class="btn sm pri" onclick="setChart('soil')">Tanah</button>
+        <button id="chAirBtn" class="btn sm" onclick="setChart('air')">Udara</button>
       </div>
-      <div class="card">
-        <div class="card-h"><span>Kelembaban Tanah S1, S2, S3 (%)</span></div>
-        <svg id="chartSoil" class="chart" viewBox="0 0 400 180"></svg>
-        <div class="legend">
-          <span class="lg"><span class="sw" style="background:#10b981"></span>Soil 1</span>
-          <span class="lg"><span class="sw" style="background:#16a34a"></span>Soil 2</span>
-          <span class="lg"><span class="sw" style="background:#0d9488"></span>Soil 3</span>
-        </div>
-      </div>
+    </div>
+    <div class="card">
+      <svg id="chartMain" class="chart" viewBox="0 0 420 175"></svg>
     </div>
   </div>
 
-  <!-- TAB KONFIGURASI -->
+  <!-- TAB PENGATURAN -->
   <div id="tabCfg" class="hidden">
-    <div class="sec-title">Koneksi WiFi Internet &amp; Cloud (atamagri.app/gh)</div>
-    <div class="card">
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-h"><h2 style="font-size:15px">Jaringan SIM7600G-H &amp; WiFi</h2></div>
       <div class="grid g2">
-        <div class="field"><label>Nama WiFi Internet (SSID Router / Hotspot)</label><input id="cStaSsid" placeholder="Contoh: WiFi_Greenhouse"></div>
-        <div class="field"><label>Password WiFi Internet (kosongkan jika tidak ganti)</label><input id="cStaPass" type="password" placeholder="Password WiFi"></div>
-        <div class="field"><label>Cloud API Endpoint</label><input id="cCloudUrl"></div>
-        <div class="field"><label>Interval Kirim ke Cloud (ms, min 5000)</label><input id="cCloudInt" type="number" min="5000" max="300000" step="1000"></div>
+        <div class="field">
+          <label for="cNetMode">Mode Koneksi</label>
+          <select id="cNetMode">
+            <option value="auto">Auto (WiFi / SIM7600 4G)</option>
+            <option value="sim">SIM7600G-H (4G Saja)</option>
+            <option value="wifi">WiFi Saja</option>
+          </select>
+        </div>
+        <div class="field"><label for="cSimApn">APN Operator</label><input id="cSimApn" placeholder="internet"></div>
+        <div class="field"><label for="cSimUser">GPRS User</label><input id="cSimUser"></div>
+        <div class="field"><label for="cSimPass">GPRS Password</label><input id="cSimPass" type="password"></div>
+        <div class="field"><label for="cStaSsid">WiFi SSID</label><input id="cStaSsid"></div>
+        <div class="field"><label for="cStaPass">WiFi Password</label><input id="cStaPass" type="password"></div>
+        <div class="field"><label for="cCloudUrl">Cloud URL</label><input id="cCloudUrl"></div>
+        <div class="field"><label for="cCloudInt">Interval (ms)</label><input id="cCloudInt" type="number" min="5000" max="300000" step="1000"></div>
       </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-top:4px">
-        <input type="checkbox" id="cCloudEn" style="width:auto"> Aktifkan pengiriman otomatis ke Cloud (atamagri.app)
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-top:6px">
+        <input type="checkbox" id="cCloudEn" style="width:18px;height:18px"> Sinkron Cloud Otomatis
       </label>
     </div>
 
-    <div class="sec-title">Identitas &amp; Label Sensor</div>
-    <div class="card">
-      <div class="grid g2">
-        <div class="field"><label>Device ID</label><input id="cDevId"></div>
-        <div class="field"><label>Label Soil 1 (Pin 32)</label><input id="cLbl1"></div>
-        <div class="field"><label>Label Soil 2 (Pin 33)</label><input id="cLbl2"></div>
-        <div class="field"><label>Label Soil 3 (Pin 34)</label><input id="cLbl3"></div>
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-h"><h2 style="font-size:15px">Kalibrasi Sensor Tanah</h2></div>
+      <div class="grid g3">
+        <div style="background:var(--bg);padding:12px;border-radius:12px;border:1px solid var(--border)">
+          <div class="card-h"><strong style="font-size:13px">Zona 1 (Pin 32)</strong><span style="font-size:12px;color:var(--muted)">ADC <b id="cAdc1">--</b></span></div>
+          <div class="field"><label for="cDry1">Kering (0%)</label><div class="row"><input type="number" id="cDry1" style="flex:1"><button class="btn sm" onclick="grab('cDry1','adc1')">Ambil</button></div></div>
+          <div class="field"><label for="cWet1">Basah (100%)</label><div class="row"><input type="number" id="cWet1" style="flex:1"><button class="btn sm" onclick="grab('cWet1','adc1')">Ambil</button></div></div>
+        </div>
+        <div style="background:var(--bg);padding:12px;border-radius:12px;border:1px solid var(--border)">
+          <div class="card-h"><strong style="font-size:13px">Zona 2 (Pin 33)</strong><span style="font-size:12px;color:var(--muted)">ADC <b id="cAdc2">--</b></span></div>
+          <div class="field"><label for="cDry2">Kering (0%)</label><div class="row"><input type="number" id="cDry2" style="flex:1"><button class="btn sm" onclick="grab('cDry2','adc2')">Ambil</button></div></div>
+          <div class="field"><label for="cWet2">Basah (100%)</label><div class="row"><input type="number" id="cWet2" style="flex:1"><button class="btn sm" onclick="grab('cWet2','adc2')">Ambil</button></div></div>
+        </div>
+        <div style="background:var(--bg);padding:12px;border-radius:12px;border:1px solid var(--border)">
+          <div class="card-h"><strong style="font-size:13px">Zona 3 (Pin 34)</strong><span style="font-size:12px;color:var(--muted)">ADC <b id="cAdc3">--</b></span></div>
+          <div class="field"><label for="cDry3">Kering (0%)</label><div class="row"><input type="number" id="cDry3" style="flex:1"><button class="btn sm" onclick="grab('cDry3','adc3')">Ambil</button></div></div>
+          <div class="field"><label for="cWet3">Basah (100%)</label><div class="row"><input type="number" id="cWet3" style="flex:1"><button class="btn sm" onclick="grab('cWet3','adc3')">Ambil</button></div></div>
+        </div>
       </div>
     </div>
 
-    <div class="sec-title">Kalibrasi 3 Sensor Tanah (ADC 0–4095)</div>
-    <div class="grid g3">
+    <div class="grid g2" style="margin-bottom:14px">
       <div class="card">
-        <div class="card-h"><span>Sensor 1 (Pin 32)</span><span>ADC: <b id="cAdc1">--</b></span></div>
-        <div class="field"><label>DRY (0%)</label><div class="row"><input type="number" id="cDry1"><button class="btn sm" onclick="grab('cDry1','adc1')">Ambil DRY</button></div></div>
-        <div class="field"><label>WET (100%)</label><div class="row"><input type="number" id="cWet1"><button class="btn sm" onclick="grab('cWet1','adc1')">Ambil WET</button></div></div>
+        <div class="card-h"><h2 style="font-size:15px">Batas Ideal</h2></div>
+        <div class="grid g2">
+          <div class="field"><label for="cDryMin">Tanah Min (%)</label><input type="number" id="cDryMin"></div>
+          <div class="field"><label for="cWetMax">Tanah Max (%)</label><input type="number" id="cWetMax"></div>
+          <div class="field"><label for="cTempMax">Suhu Max (°C)</label><input type="number" id="cTempMax"></div>
+          <div class="field"><label for="cHumMax">Lembab Max (%)</label><input type="number" id="cHumMax"></div>
+        </div>
       </div>
       <div class="card">
-        <div class="card-h"><span>Sensor 2 (Pin 33)</span><span>ADC: <b id="cAdc2">--</b></span></div>
-        <div class="field"><label>DRY (0%)</label><div class="row"><input type="number" id="cDry2"><button class="btn sm" onclick="grab('cDry2','adc2')">Ambil DRY</button></div></div>
-        <div class="field"><label>WET (100%)</label><div class="row"><input type="number" id="cWet2"><button class="btn sm" onclick="grab('cWet2','adc2')">Ambil WET</button></div></div>
-      </div>
-      <div class="card">
-        <div class="card-h"><span>Sensor 3 (Pin 34)</span><span>ADC: <b id="cAdc3">--</b></span></div>
-        <div class="field"><label>DRY (0%)</label><div class="row"><input type="number" id="cDry3"><button class="btn sm" onclick="grab('cDry3','adc3')">Ambil DRY</button></div></div>
-        <div class="field"><label>WET (100%)</label><div class="row"><input type="number" id="cWet3"><button class="btn sm" onclick="grab('cWet3','adc3')">Ambil WET</button></div></div>
+        <div class="card-h"><h2 style="font-size:15px">Identitas</h2></div>
+        <div class="grid g2">
+          <div class="field"><label for="cDevId">Device ID</label><input id="cDevId"></div>
+          <div class="field"><label for="cLbl1">Label 1</label><input id="cLbl1"></div>
+          <div class="field"><label for="cLbl2">Label 2</label><input id="cLbl2"></div>
+          <div class="field"><label for="cLbl3">Label 3</label><input id="cLbl3"></div>
+        </div>
       </div>
     </div>
 
-    <div class="sec-title">Ambang Batas Peringatan</div>
-    <div class="card">
-      <div class="grid g4">
-        <div class="field"><label>Tanah Kering Min (%)</label><input type="number" id="cDryMin"></div>
-        <div class="field"><label>Tanah Basah Max (%)</label><input type="number" id="cWetMax"></div>
-        <div class="field"><label>Suhu Tinggi Max (°C)</label><input type="number" id="cTempMax"></div>
-        <div class="field"><label>Lembab Udara Max (%)</label><input type="number" id="cHumMax"></div>
-      </div>
-    </div>
-
-    <div class="row" style="justify-content:space-between;margin-top:16px">
-      <button class="btn" onclick="resetCfg()">Reset Kalibrasi Default</button>
-      <button class="btn primary" onclick="saveCfg()">Simpan ke ESP32</button>
+    <div class="row" style="justify-content:space-between">
+      <button class="btn" onclick="resetCfg()">Reset Default</button>
+      <button class="btn pri" onclick="saveCfg()">Simpan Pengaturan</button>
     </div>
   </div>
 </div>
@@ -699,47 +1442,67 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <script>
 let liveAdc = {adc1:0, adc2:0, adc3:0};
 let cfgLoaded = false;
+let curRelayAuto = false;
+let chartMode = 'soil';
+let lastHist = [];
 
 function switchTab(t){
   document.getElementById('tabMon').className = t==='mon'?'':'hidden';
   document.getElementById('tabCfg').className = t==='cfg'?'':'hidden';
-  document.getElementById('tMon').className = t==='mon'?'btn primary':'btn';
-  document.getElementById('tCfg').className = t==='cfg'?'btn primary':'btn';
+  document.getElementById('tMon').className = t==='mon'?'tab on':'tab';
+  document.getElementById('tCfg').className = t==='cfg'?'tab on':'tab';
+}
+
+function setChart(m){
+  chartMode = m;
+  document.getElementById('chSoilBtn').className = m==='soil'?'btn sm pri':'btn sm';
+  document.getElementById('chAirBtn').className = m==='air'?'btn sm pri':'btn sm';
+  renderChart();
 }
 
 function toast(ok, msg){
   const el = document.getElementById('toast');
   el.className = 'toast ' + (ok?'ok':'err');
   el.textContent = msg;
-  setTimeout(()=>el.className='toast', 4500);
+  setTimeout(()=>el.className='toast', 4000);
 }
 
-function grab(inputId, adcKey){
-  document.getElementById(inputId).value = liveAdc[adcKey];
-}
+function grab(id, k){ document.getElementById(id).value = liveAdc[k]; }
 
 function soilBadge(v, min, max){
-  if(v < min) return ['Kering', 'b-dry', '#dc2626'];
-  if(v > max) return ['Basah', 'b-wet', '#2563eb'];
-  return ['Optimal', 'b-ok', '#059669'];
+  if(v < min) return ['Kering', 'b-dry', '#B42318'];
+  if(v > max) return ['Basah', 'b-wet', '#1D5A8A'];
+  return ['Optimal', 'b-ok', '#3B7A20'];
 }
 
-function drawChart(svgId, hist, series, yMin, yMax){
-  const svg = document.getElementById(svgId);
-  if(!hist || hist.length < 2){ svg.innerHTML = '<text x="200" y="95" text-anchor="middle" fill="#94a3b8" font-size="12">Mengumpulkan data...</text>'; return; }
-  const W=400, H=180, P=24;
+function renderBars(csq, ok){
+  const lvl = !ok ? 0 : (csq>=20?4:csq>=14?3:csq>=8?2:1);
+  const hs = [25,50,75,100];
+  document.getElementById('sigBars').innerHTML = hs.map((h,i)=>`<span style="height:${h}%" class="${i<lvl?'on':''}"></span>`).join('');
+}
+
+function renderChart(){
+  const svg = document.getElementById('chartMain');
+  if(!lastHist || lastHist.length < 2){
+    svg.innerHTML = '<text x="210" y="92" text-anchor="middle" fill="#4E6254" font-size="12">Mengumpulkan data...</text>';
+    return;
+  }
+  const W=420, H=175, P=26;
+  const series = chartMode==='soil'
+    ? [{k:'s1',c:'#1F4D2E'},{k:'s2',c:'#3B7A20'},{k:'s3',c:'#7AA34B'}]
+    : [{k:'t',c:'#B42318'},{k:'h',c:'#1D5A8A'}];
   let html = '';
   for(let i=0;i<=4;i++){
     const y = P + (H-2*P)*(i/4);
-    const lbl = Math.round(yMax - (yMax-yMin)*(i/4));
-    html += `<line x1="${P}" y1="${y}" x2="${W-10}" y2="${y}" stroke="#e2e8f0" stroke-dasharray="3"/>`;
-    html += `<text x="2" y="${y+4}" fill="#94a3b8" font-size="10">${lbl}</text>`;
+    const lbl = Math.round(100 - 100*(i/4));
+    html += `<line x1="${P}" y1="${y}" x2="${W-10}" y2="${y}" stroke="#ECE8DC" stroke-dasharray="3"/>`;
+    html += `<text x="2" y="${y+4}" fill="#4E6254" font-size="10">${lbl}</text>`;
   }
   series.forEach(s=>{
-    const pts = hist.map((d,idx)=>{
-      const x = P + (W-P-10)*(idx/(hist.length-1));
-      const v = Math.min(Math.max(Number(d[s.k]||0), yMin), yMax);
-      const y = H - P - ((v-yMin)/(yMax-yMin))*(H-2*P);
+    const pts = lastHist.map((d,idx)=>{
+      const x = P + (W-P-10)*(idx/(lastHist.length-1));
+      const v = Math.min(Math.max(Number(d[s.k]||0), 0), 100);
+      const y = H - P - (v/100)*(H-2*P);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     }).join(' ');
     html += `<polyline fill="none" stroke="${s.c}" stroke-width="2.2" points="${pts}"/>`;
@@ -748,10 +1511,14 @@ function drawChart(svgId, hist, series, yMin, yMax){
 }
 
 function populateCfgForm(c){
+  document.getElementById('cNetMode').value = c.net_mode || 'auto';
+  document.getElementById('cSimApn').value = c.sim_apn || 'internet';
+  document.getElementById('cSimUser').value = c.sim_user || '';
+  document.getElementById('cSimPass').value = '';
   document.getElementById('cStaSsid').value = c.sta_ssid || '';
   document.getElementById('cStaPass').value = '';
   document.getElementById('cCloudUrl').value = c.cloud_url || '';
-  document.getElementById('cCloudInt').value = c.cloud_interval_ms || 15000;
+  document.getElementById('cCloudInt').value = c.cloud_interval_ms || 30000;
   document.getElementById('cCloudEn').checked = !!c.cloud_enabled;
   document.getElementById('cDevId').value = c.device_id;
   document.getElementById('cLbl1').value = c.label_1;
@@ -775,55 +1542,95 @@ async function poll(){
     const j = await r.json();
     const d = j.latest, c = j.config;
     document.getElementById('hdrDev').textContent = j.device_id;
-    document.getElementById('hdrUp').textContent = d.uptime_s + 's';
-    document.getElementById('staStatus').textContent = j.sta_connected ? ('Terhubung (' + j.sta_ip + ')') : (c.sta_ssid ? 'Menghubungkan ke ' + c.sta_ssid + '...' : 'Belum diatur');
+    document.getElementById('hdrClk').textContent = j.clock || (d.uptime_s + 's');
+    document.getElementById('connStatus').textContent = 'Lokal Aktif';
+
+    renderBars(j.sim_csq, j.sim_connected);
+    document.getElementById('simStatus').textContent = j.sim_connected
+      ? ((j.sim_operator || '4G') + ' (CSQ ' + j.sim_csq + ')')
+      : (j.sim_ready ? 'Mencari jaringan' : 'Offline');
+
+    const st = document.getElementById('staStatus');
+    st.textContent = j.sta_connected ? ('WiFi ' + j.sta_ip) : 'WiFi Off';
+    st.className = 'badge ' + (j.sta_connected ? 'b-ok' : 'b-muted');
     document.getElementById('cloudStatus').textContent = j.cloud_msg || '-';
 
-    document.getElementById('valTemp').textContent = d.dht_valid ? d.temperature_C.toFixed(1)+' °C' : 'Err';
-    document.getElementById('valHum').textContent = d.dht_valid ? d.humidity_.toFixed(1)+' %' : 'Err';
+    document.getElementById('valTemp').textContent = d.dht_valid ? d.temperature_C.toFixed(1)+'°C' : '--';
+    document.getElementById('valHum').textContent = d.dht_valid ? d.humidity_.toFixed(0)+'%' : '--';
+    document.getElementById('valLux').textContent = d.lux_valid ? d.light_lux.toFixed(0)+' lx' : '--';
+    document.getElementById('valVolt').textContent = d.ina_valid ? d.sol_voltage_V.toFixed(2)+' V' : '-- V';
+    document.getElementById('valCurr').textContent = d.ina_valid ? d.sol_current_mA.toFixed(0)+' mA' : '-- mA';
+    document.getElementById('valPwr').textContent = d.ina_valid ? d.sol_power_W.toFixed(2)+' W' : '-- W';
 
-    const tb = document.getElementById('tempBadge');
-    tb.textContent = d.temperature_C > c.temp_max ? 'Panas' : 'Normal';
-    tb.className = 'badge ' + (d.temperature_C > c.temp_max ? 'b-dry' : 'b-ok');
+    const rb = document.getElementById('rlyBadge');
+    rb.textContent = d.relay_on ? 'ON' : 'OFF';
+    rb.className = 'badge ' + (d.relay_on ? 'b-ok' : 'b-muted');
+    curRelayAuto = !!c.relay_auto;
+    const ba = document.getElementById('btnAuto');
+    ba.textContent = curRelayAuto ? 'Auto ON' : 'Auto';
+    ba.className = curRelayAuto ? 'btn sm pri' : 'btn sm';
 
-    const hb = document.getElementById('humBadge');
-    hb.textContent = d.humidity_ > c.humidity_max ? 'Tinggi' : 'Normal';
-    hb.className = 'badge ' + (d.humidity_ > c.humidity_max ? 'b-warn' : 'b-ok');
+    // Radial gauge
+    const avg = Math.min(Math.max(Number(d.soil_moisture||0), 0), 100);
+    const arc = document.getElementById('gArc');
+    arc.setAttribute('stroke-dasharray', `${(avg/100*245).toFixed(1)} 327`);
+    arc.setAttribute('stroke', avg < c.soil_dry_min ? '#F97066' : avg > c.soil_wet_max ? '#60A5FA' : '#A3E635');
+    document.getElementById('vAvg').textContent = avg.toFixed(0) + '%';
+
+    const ov = document.getElementById('ovBadge');
+    if(avg < c.soil_dry_min){ ov.textContent='Perlu Siram'; ov.className='badge b-dry'; }
+    else if(d.dht_valid && d.temperature_C > c.temp_max){ ov.textContent='Suhu Tinggi'; ov.className='badge b-warn'; }
+    else { ov.textContent='Kondisi Optimal'; ov.className='badge b-ok'; }
 
     liveAdc = {adc1:d.soil_adc_1, adc2:d.soil_adc_2, adc3:d.soil_adc_3};
     document.getElementById('cAdc1').textContent = d.soil_adc_1;
     document.getElementById('cAdc2').textContent = d.soil_adc_2;
     document.getElementById('cAdc3').textContent = d.soil_adc_3;
 
-    [[1,d.soil_moisture_1,d.soil_adc_1,c.label_1,c.dry_1,c.wet_1],
-     [2,d.soil_moisture_2,d.soil_adc_2,c.label_2,c.dry_2,c.wet_2],
-     [3,d.soil_moisture_3,d.soil_adc_3,c.label_3,c.dry_3,c.wet_3]].forEach(([i,v,adc,lbl,dr,wt])=>{
+    [[1,d.soil_moisture_1,d.soil_adc_1,c.label_1],
+     [2,d.soil_moisture_2,d.soil_adc_2,c.label_2],
+     [3,d.soil_moisture_3,d.soil_adc_3,c.label_3]].forEach(([i,v,adc,lbl])=>{
       const [txt,cls,col] = soilBadge(v, c.soil_dry_min, c.soil_wet_max);
       document.getElementById('lbl'+i).textContent = lbl;
       document.getElementById('vS'+i).textContent = v + '%';
       document.getElementById('adc'+i).textContent = adc;
-      document.getElementById('cal'+i).textContent = dr+'/'+wt;
       const b = document.getElementById('bS'+i); b.textContent=txt; b.className='badge '+cls;
       const bar = document.getElementById('bar'+i); bar.style.width=v+'%'; bar.style.background=col;
+      const bd = document.getElementById('band'+i); bd.style.left=c.soil_dry_min+'%'; bd.style.width=Math.max(c.soil_wet_max-c.soil_dry_min,4)+'%';
     });
 
-    const [at,ac,acol] = soilBadge(d.soil_moisture, c.soil_dry_min, c.soil_wet_max);
-    document.getElementById('vAvg').textContent = d.soil_moisture.toFixed(1)+'%';
-    const ba = document.getElementById('bAvg'); ba.textContent=at; ba.className='badge '+ac;
-    const barA = document.getElementById('barAvg'); barA.style.width=d.soil_moisture+'%'; barA.style.background=acol;
-    document.getElementById('targetRange').textContent = `Target: ${c.soil_dry_min}% - ${c.soil_wet_max}%`;
-
-    drawChart('chartAir', j.history, [{k:'t',c:'#ef4444'},{k:'h',c:'#3b82f6'}], 0, 100);
-    drawChart('chartSoil', j.history, [{k:'s1',c:'#10b981'},{k:'s2',c:'#16a34a'},{k:'s3',c:'#0d9488'}], 0, 100);
+    document.getElementById('targetRange').textContent = `Ideal ${c.soil_dry_min}% - ${c.soil_wet_max}%`;
+    lastHist = j.history || [];
+    renderChart();
 
     if(!cfgLoaded){ populateCfgForm(c); cfgLoaded = true; }
   }catch(e){
-    document.getElementById('connStatus').textContent = 'Reconnecting...';
+    document.getElementById('connStatus').textContent = 'Menghubungkan...';
   }
+}
+
+async function setRelay(on){
+  try{
+    const r = await fetch('/api/relay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on})});
+    const j = await r.json();
+    if(j.success){ toast(true,'Pompa ' + (j.relay_on?'ON':'OFF')); poll(); }
+  }catch(e){ toast(false,'Gagal mengubah relay'); }
+}
+
+async function toggleAuto(){
+  try{
+    const r = await fetch('/api/relay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto:!curRelayAuto})});
+    const j = await r.json();
+    if(j.success){ toast(true,'Auto Relay ' + (j.relay_auto?'ON':'OFF')); poll(); }
+  }catch(e){ toast(false,'Gagal mengubah mode'); }
 }
 
 async function saveCfg(){
   const payload = {
+    net_mode: document.getElementById('cNetMode').value,
+    sim_apn: document.getElementById('cSimApn').value.trim(),
+    sim_user: document.getElementById('cSimUser').value.trim(),
+    sim_pass: document.getElementById('cSimPass').value,
     sta_ssid: document.getElementById('cStaSsid').value.trim(),
     sta_pass: document.getElementById('cStaPass').value,
     cloud_url: document.getElementById('cCloudUrl').value.trim(),
@@ -847,26 +1654,26 @@ async function saveCfg(){
   try{
     const r = await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const j = await r.json();
-    if(j.success){ populateCfgForm(j.config); toast(true,'Konfigurasi & WiFi tersimpan di ESP32!'); poll(); }
-    else toast(false,'Gagal menyimpan konfigurasi');
-  }catch(e){ toast(false,'Koneksi ke ESP32 terputus'); }
+    if(j.success){ populateCfgForm(j.config); toast(true,'Tersimpan di ESP32'); poll(); }
+    else toast(false,'Gagal menyimpan');
+  }catch(e){ toast(false,'Koneksi terputus'); }
 }
 
 async function testCloud(){
-  toast(true,'Mengirim data ke cloud...');
+  toast(true,'Mengirim data...');
   try{
     const r = await fetch('/api/cloud-test',{method:'POST'});
     const j = await r.json();
     toast(j.success, j.message || 'Selesai');
     poll();
-  }catch(e){ toast(false,'Gagal tes kirim cloud'); }
+  }catch(e){ toast(false,'Gagal kirim'); }
 }
 
 async function resetCfg(){
   try{
     const r = await fetch('/api/config/reset',{method:'POST'});
     const j = await r.json();
-    if(j.success){ populateCfgForm(j.config); toast(true,'Kalibrasi dikembalikan ke default (WiFi tetap tersimpan)'); poll(); }
+    if(j.success){ populateCfgForm(j.config); toast(true,'Dikembalikan ke default'); poll(); }
   }catch(e){ toast(false,'Gagal reset'); }
 }
 
@@ -883,19 +1690,50 @@ void handleRoot() {
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(300);
 
   loadConfig();
-  dht.begin();
-  delay(2000);
 
-  // Mode Hybrid: AP (lokal http://atamagri.gh) + STA (internet untuk atamagri.app/gh)
+  // Relay default OFF saat boot
+  pinMode(RELAY_PIN, OUTPUT);
+  setRelayOutput(false);
+
+  // Inisialisasi I2C & Sensor
+  Wire.begin(21, 22);
+  dht.begin();
+
+  rtcOk = rtc.begin();
+  if (!rtcOk) {
+    Serial.println("[I2C] RTC DS3231 tidak terdeteksi.");
+  } else if (rtc.lostPower()) {
+    Serial.println("[I2C] RTC kehilangan daya, set ke waktu kompilasi.");
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+
+  bh1750Ok = lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE);
+  if (!bh1750Ok) Serial.println("[I2C] BH1750 tidak terdeteksi.");
+
+  ina219Ok = ina219.begin();
+  if (!ina219Ok) Serial.println("[I2C] INA219 tidak terdeteksi.");
+
+  lcdOk = checkI2CAddress(0x27);
+  if (lcdOk) {
+    lcd.init();
+    lcd.backlight();
+    lcd.setCursor(0, 0);
+    lcd.print("Atamagri GH 4G");
+    lcd.setCursor(0, 1);
+    lcd.print("Inisialisasi...");
+  } else {
+    Serial.println("[I2C] LCD 16x2 (0x27) tidak terdeteksi.");
+  }
+
+  // Mode WiFi Hybrid: Local AP (http://atamagri.gh) + STA opsional
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS);
   delay(200);
 
   IPAddress apIP = WiFi.softAPIP();
-
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(DNS_PORT, "*", apIP);
 
@@ -905,11 +1743,16 @@ void setup() {
 
   connectStaWiFi();
 
-  Serial.println("\n=== ATAMAGRI GREENHOUSE (HYBRID AP + CLOUD) ===");
+  // Inisialisasi SIM7600G-H (non-fatal jika SIM/modem belum siap)
+  if (cfg.netMode != "wifi") {
+    initAndConnectSim7600(true);
+  }
+
+  Serial.println("\n=== ATAMAGRI GREENHOUSE (ESP32 + SIM7600G-H 4G + AP) ===");
   Serial.print("Local WiFi : "); Serial.println(AP_SSID);
   Serial.print("Local URL  : http://"); Serial.println(LOCAL_DOMAIN);
   Serial.print("Cloud API  : "); Serial.println(cfg.cloudUrl);
-  Serial.println("S1 = Pin 32 | S2 = Pin 33 | S3 = Pin 34 | DHT22 = Pin 4");
+  Serial.println("Pins: Soil=32,33,34 | DHT22=18 | Relay=19 | I2C=21,22 | SIM=RX16,TX17,PWR5,RST4");
   Serial.println("-------------------------------------------------");
 
   server.on("/", HTTP_GET, handleRoot);
@@ -922,6 +1765,8 @@ void setup() {
   server.on("/api/config/reset", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/cloud-test", HTTP_POST, handleApiCloudTest);
   server.on("/api/cloud-test", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
+  server.on("/api/relay", HTTP_POST, handleApiRelay);
+  server.on("/api/relay", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.onNotFound([]() {
     server.sendHeader("Location", String("http://") + LOCAL_DOMAIN + "/", true);
     server.send(302, "text/plain", "");
@@ -929,6 +1774,7 @@ void setup() {
   server.begin();
 
   readSensors();
+  updateLcdDisplay();
 }
 
 void loop() {
@@ -937,19 +1783,43 @@ void loop() {
 
   unsigned long now = millis();
 
+  // 1. Baca semua sensor setiap 2 detik
   if (now - lastReadMs >= READ_INTERVAL_MS) {
     lastReadMs = now;
     readSensors();
   }
 
-  // Reconnect STA WiFi setiap 30 detik jika belum tersambung tapi SSID sudah diisi
-  if (cfg.staSsid.length() > 0 && WiFi.status() != WL_CONNECTED && (now - lastStaRetryMs >= 30000)) {
+  // 2. Rotasi halaman LCD setiap 3 detik
+  if (lcdOk && (now - lastLcdMs >= LCD_INTERVAL_MS)) {
+    lastLcdMs = now;
+    updateLcdDisplay();
+  }
+
+  // 3. Reconnect WiFi STA jika SSID diisi
+  if (cfg.netMode != "sim" && cfg.staSsid.length() > 0 && WiFi.status() != WL_CONNECTED && (now - lastStaRetryMs >= 30000)) {
     connectStaWiFi();
   }
 
-  // Kirim data ke Cloud secara berkala jika WiFi Internet tersambung
-  if (cfg.cloudEnabled && WiFi.status() == WL_CONNECTED && (now - lastCloudSendMs >= cfg.cloudIntervalMs)) {
-    lastCloudSendMs = now;
-    sendToCloud();
+  // 4. Refresh status & reconnect SIM7600G-H jika terputus
+  if (cfg.netMode != "wifi") {
+    if (simModemReady && (now - lastSimPollMs >= 15000)) {
+      lastSimPollMs = now;
+      refreshSimStatus();
+    }
+    if (forceSimReconnect || (!simGprsConnected && (now - lastSimRetryMs >= 45000))) {
+      forceSimReconnect = false;
+      initAndConnectSim7600(!simModemReady);
+    }
+  }
+
+  // 5. Kirim telemetri ke Cloud secara berkala
+  if (cfg.cloudEnabled && (now - lastCloudSendMs >= cfg.cloudIntervalMs)) {
+    bool wifiReady = (WiFi.status() == WL_CONNECTED);
+    bool simReady = (simModemReady && simGprsConnected);
+    bool hasInternet = (cfg.netMode == "sim") ? simReady : (cfg.netMode == "wifi" ? wifiReady : (wifiReady || simReady));
+    if (hasInternet) {
+      lastCloudSendMs = now;
+      sendToCloud();
+    }
   }
 }
