@@ -76,8 +76,16 @@ ESP_SSLClient sslClient;
 bool simModemReady = false;
 bool simGprsConnected = false;
 int simSignalCsq = 99;
+long simDetectedBaud = SIM_BAUD;
 String simOperator = "";
 String simLocalIp = "";
+String simDiagMsg = "Belum diinisialisasi";
+String simCardState = "UNKNOWN";
+
+// WiFi STA non-blocking connect guard (prevents STA scan from killing SoftAP!)
+bool staConnecting = false;
+unsigned long staConnectStartMs = 0;
+const unsigned long STA_CONNECT_TIMEOUT_MS = 10000;
 
 // --- WEB SERVER, DNS & NVS STORAGE ---
 WebServer server(80);
@@ -300,19 +308,37 @@ void resetConfigToDefault() {
   saveConfig();
 }
 
-// --- WIFI STA ---
+// --- WIFI STA (Dibatasi timeout agar tidak mengganggu SoftAP) ---
 void connectStaWiFi() {
-  if (cfg.staSsid.length() == 0) {
+  if (cfg.staSsid.length() == 0 || cfg.netMode == "sim") {
+    staConnecting = false;
     return;
   }
   Serial.println("[STA] Menghubungkan ke WiFi Internet: " + cfg.staSsid);
   WiFi.begin(cfg.staSsid.c_str(), cfg.staPass.c_str());
+  staConnecting = true;
+  staConnectStartMs = millis();
   lastStaRetryMs = millis();
+}
+
+void maintainStaWiFi() {
+  if (!staConnecting) return;
+  if (WiFi.status() == WL_CONNECTED) {
+    staConnecting = false;
+    Serial.println("[STA] WiFi Internet terhubung! IP: " + WiFi.localIP().toString());
+    return;
+  }
+  // Hentikan scan STA setelah 10 detik agar radio kembali stabil memancarkan AP Atamagri-Greenhouse
+  if (millis() - staConnectStartMs >= STA_CONNECT_TIMEOUT_MS) {
+    staConnecting = false;
+    WiFi.disconnect(false);
+    Serial.println("[STA] WiFi '" + cfg.staSsid + "' tidak ditemukan, menghentikan scan agar AP tetap stabil.");
+  }
 }
 
 // --- SIM7600G-H MODEM MANAGEMENT ---
 void powerOnSim7600() {
-  Serial.println("[SIM7600] Menyalakan modem via PWRKEY (GPIO " + String(SIM_PWRKEY) + ")...");
+  Serial.println("[SIM7600] Pulse PWRKEY (GPIO " + String(SIM_PWRKEY) + ")...");
   pinMode(SIM_RESET, OUTPUT);
   digitalWrite(SIM_RESET, LOW);
 
@@ -322,7 +348,26 @@ void powerOnSim7600() {
   digitalWrite(SIM_PWRKEY, HIGH);
   delay(1200);
   digitalWrite(SIM_PWRKEY, LOW);
-  delay(3500);
+  delay(2500);
+}
+
+bool probeSimBaudrate() {
+  const long bauds[] = {115200, 9600, 57600};
+  for (int i = 0; i < 3; i++) {
+    SerialAT.end();
+    delay(50);
+    SerialAT.begin(bauds[i], SERIAL_8N1, SIM_RX, SIM_TX);
+    delay(150);
+    if (modem.testAT(1200)) {
+      simDetectedBaud = bauds[i];
+      Serial.println("[SIM7600] Respons AT OK pada " + String(bauds[i]) + " bps!");
+      return true;
+    }
+  }
+  // Kembalikan ke default 115200
+  SerialAT.end();
+  SerialAT.begin(SIM_BAUD, SERIAL_8N1, SIM_RX, SIM_TX);
+  return false;
 }
 
 void refreshSimStatus() {
@@ -339,43 +384,65 @@ void refreshSimStatus() {
   if (simGprsConnected && simLocalIp.length() == 0) {
     simLocalIp = modem.getLocalIP();
   }
+  if (simGprsConnected) {
+    simDiagMsg = "4G Terhubung (" + (simOperator.length() ? simOperator : "OK") + ", CSQ " + String(simSignalCsq) + ")";
+  }
 }
 
 bool initAndConnectSim7600(bool doPowerPulse) {
   lastSimRetryMs = millis();
   if (cfg.netMode == "wifi") {
+    simDiagMsg = "Nonaktif (Mode WiFi Saja)";
     return false;
   }
 
-  if (doPowerPulse) {
+  // Cek dulu apakah modem sudah menyala (jangan mematikan modem yang sudah ON!)
+  Serial.println("[SIM7600] Mengecek komunikasi UART (RX=" + String(SIM_RX) + ", TX=" + String(SIM_TX) + ")...");
+  bool atOk = probeSimBaudrate();
+
+  if (!atOk && doPowerPulse) {
     powerOnSim7600();
+    atOk = probeSimBaudrate();
   }
 
-  SerialAT.begin(SIM_BAUD, SERIAL_8N1, SIM_RX, SIM_TX);
-  delay(300);
-
-  Serial.println("[SIM7600] Mengecek respons AT modem...");
-  if (!modem.testAT(3000)) {
-    Serial.println("[SIM7600] Tidak ada respons AT, mencoba init/restart...");
-    if (!modem.init()) {
-      simModemReady = false;
-      simGprsConnected = false;
-      Serial.println("[SIM7600] Modem tidak terdeteksi. Cek daya (min 5V/2A), TX/RX, dan PWRKEY.");
-      return false;
-    }
-  } else {
-    modem.init();
+  if (!atOk) {
+    simModemReady = false;
+    simGprsConnected = false;
+    simCardState = "NO_MODEM";
+    simDiagMsg = "Tidak ada respons AT (cek daya 5V 2A, TX/RX silang, & LED PWR/NET)";
+    Serial.println("[SIM7600] " + simDiagMsg);
+    return false;
   }
 
+  modem.init();
   simModemReady = true;
   String info = modem.getModemInfo();
   Serial.println("[SIM7600] Modem Info: " + info);
 
-  Serial.println("[SIM7600] Menunggu jaringan seluler...");
+  // Cek status kartu SIM (CPIN)
+  SimStatus simSt = modem.getSimStatus();
+  if (simSt == SIM_READY) {
+    simCardState = "READY";
+    Serial.println("[SIM7600] Kartu SIM: READY");
+  } else if (simSt == SIM_LOCKED) {
+    simCardState = "PIN_LOCKED";
+    simDiagMsg = "Kartu SIM terkunci PIN (matikan PIN SIM lewat HP)";
+    Serial.println("[SIM7600] " + simDiagMsg);
+    return false;
+  } else {
+    simCardState = "MISSING";
+    simDiagMsg = "Kartu SIM tidak terbaca (cek posisi slot SIM & restart modem)";
+    Serial.println("[SIM7600] " + simDiagMsg);
+    return false;
+  }
+
+  simSignalCsq = modem.getSignalQuality();
+  Serial.println("[SIM7600] Menunggu jaringan seluler (CSQ awal=" + String(simSignalCsq) + ")...");
   if (!modem.waitForNetwork(15000L)) {
     simGprsConnected = false;
     simSignalCsq = modem.getSignalQuality();
-    Serial.println("[SIM7600] Jaringan belum terdaftar (CSQ=" + String(simSignalCsq) + "). Cek kartu SIM & antena.");
+    simDiagMsg = "Belum dapat sinyal seluler (CSQ=" + String(simSignalCsq) + ", cek antena 4G)";
+    Serial.println("[SIM7600] " + simDiagMsg);
     return false;
   }
 
@@ -383,16 +450,18 @@ bool initAndConnectSim7600(bool doPowerPulse) {
   simSignalCsq = modem.getSignalQuality();
   Serial.println("[SIM7600] Terdaftar di: " + simOperator + " (CSQ=" + String(simSignalCsq) + ")");
 
-  Serial.println("[SIM7600] Menghubungkan GPRS/4G (APN: " + cfg.simApn + ")...");
+  Serial.println("[SIM7600] Menghubungkan 4G/GPRS (APN: " + cfg.simApn + ")...");
   if (!modem.gprsConnect(cfg.simApn.c_str(), cfg.simUser.c_str(), cfg.simPass.c_str())) {
     simGprsConnected = false;
-    Serial.println("[SIM7600] Gagal konek GPRS/4G. Cek APN operator & kuota.");
+    simDiagMsg = "Gagal data 4G dengan APN '" + cfg.simApn + "' (cek pilihan operator & kuota)";
+    Serial.println("[SIM7600] " + simDiagMsg);
     return false;
   }
 
   simGprsConnected = true;
   simLocalIp = modem.getLocalIP();
-  Serial.println("[SIM7600] 4G/GPRS Terhubung! IP: " + simLocalIp);
+  simDiagMsg = "4G Terhubung (" + simOperator + ", IP " + simLocalIp + ")";
+  Serial.println("[SIM7600] " + simDiagMsg);
   return true;
 }
 
@@ -927,6 +996,9 @@ void handleApiSensorData() {
   doc["sim_csq"] = simSignalCsq;
   doc["sim_operator"] = simOperator;
   doc["sim_ip"] = simLocalIp;
+  doc["sim_card"] = simCardState;
+  doc["sim_diag"] = simDiagMsg;
+  doc["sim_baud"] = simDetectedBaud;
   doc["cloud_http"] = lastCloudHttpCode;
   doc["cloud_msg"] = lastCloudMsg;
   doc["cloud_transport"] = lastCloudTransport;
@@ -1133,6 +1205,21 @@ void handleApiCloudTest() {
   server.send(200, "application/json", out);
 }
 
+void handleApiSimReconnect() {
+  sendCorsHeaders();
+  bool ok = initAndConnectSim7600(true);
+  StaticJsonDocument<384> resp;
+  resp["success"] = ok;
+  resp["sim_ready"] = simModemReady;
+  resp["sim_connected"] = simGprsConnected;
+  resp["sim_card"] = simCardState;
+  resp["sim_csq"] = simSignalCsq;
+  resp["message"] = simDiagMsg;
+  String out;
+  serializeJson(resp, out);
+  server.send(200, "application/json", out);
+}
+
 // --- EMBEDDED OFFLINE DASHBOARD HTML (Atamagri Botanical Field Instrument) ---
 const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -1288,8 +1375,9 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
               <strong style="font-size:13px" id="simStatus">Mencari...</strong>
             </div>
           </div>
-          <span class="badge b-muted" id="staStatus">WiFi Off</span>
+          <button class="btn sm" onclick="testSim()">Tes 4G</button>
         </div>
+        <div style="font-size:11px;color:var(--muted);padding:4px 0 8px;border-bottom:1px solid var(--sub)" id="simDiag">Memeriksa modem...</div>
 
         <div class="op-row">
           <div>
@@ -1315,7 +1403,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div class="op-row" style="font-size:12px;color:var(--muted)">
-          <span>Cloud</span>
+          <span class="badge b-muted" id="staStatus">WiFi Off</span>
           <strong style="color:var(--fg)" id="cloudStatus">Belum mengirim</strong>
         </div>
       </div>
@@ -1377,15 +1465,35 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
             <option value="wifi">WiFi Saja</option>
           </select>
         </div>
-        <div class="field"><label for="cSimApn">APN Operator</label><input id="cSimApn" placeholder="internet"></div>
-        <div class="field"><label for="cSimUser">GPRS User</label><input id="cSimUser"></div>
-        <div class="field"><label for="cSimPass">GPRS Password</label><input id="cSimPass" type="password"></div>
-        <div class="field"><label for="cStaSsid">WiFi SSID</label><input id="cStaSsid"></div>
-        <div class="field"><label for="cStaPass">WiFi Password</label><input id="cStaPass" type="password"></div>
+        <div class="field">
+          <label for="cSimOp">Kartu SIM / Operator Indonesia</label>
+          <select id="cSimOp" onchange="applyOperatorPreset()">
+            <option value="telkomsel">Telkomsel / by.U (APN: internet)</option>
+            <option value="indosat">Indosat Ooredoo / IM3 (APN: indosatgprs)</option>
+            <option value="tri">Tri / 3 Indonesia (APN: 3data)</option>
+            <option value="xl">XL Axiata / Live.On (APN: internet)</option>
+            <option value="xlgprs">XL Alternatif (APN: www.xlgprs.net)</option>
+            <option value="axis">AXIS (APN: axis)</option>
+            <option value="smartfren">Smartfren (APN: smartfren4g)</option>
+            <option value="custom">Custom (Isi APN Manual)</option>
+          </select>
+        </div>
+        <div class="field"><label for="cStaSsid">WiFi Internet (Opsional, kosongkan jika pakai 4G)</label><input id="cStaSsid" placeholder="Kosongkan jika tidak pakai WiFi"></div>
+        <div class="field"><label for="cStaPass">Password WiFi</label><input id="cStaPass" type="password"></div>
         <div class="field"><label for="cCloudUrl">Cloud URL</label><input id="cCloudUrl"></div>
-        <div class="field"><label for="cCloudInt">Interval (ms)</label><input id="cCloudInt" type="number" min="5000" max="300000" step="1000"></div>
+        <div class="field"><label for="cCloudInt">Interval Kirim (ms)</label><input id="cCloudInt" type="number" min="5000" max="300000" step="1000"></div>
       </div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-top:6px">
+
+      <details id="advApn" style="margin-top:8px;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--muted)">Pengaturan APN &amp; Login Operator Lanjutan (Otomatis terisi)</summary>
+        <div class="grid g3" style="margin-top:10px">
+          <div class="field" style="margin-bottom:0"><label for="cSimApn">APN</label><input id="cSimApn" placeholder="internet"></div>
+          <div class="field" style="margin-bottom:0"><label for="cSimUser">Username (kosongkan)</label><input id="cSimUser" placeholder="Kosong"></div>
+          <div class="field" style="margin-bottom:0"><label for="cSimPass">Password (kosongkan)</label><input id="cSimPass" type="password" placeholder="Kosong"></div>
+        </div>
+      </details>
+
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-top:10px">
         <input type="checkbox" id="cCloudEn" style="width:18px;height:18px"> Sinkron Cloud Otomatis
       </label>
     </div>
@@ -1510,9 +1618,46 @@ function renderChart(){
   svg.innerHTML = html;
 }
 
+const ID_OPERATORS = {
+  telkomsel: { apn: 'internet', user: '', pass: '' },
+  indosat:   { apn: 'indosatgprs', user: '', pass: '' },
+  tri:       { apn: '3data', user: '', pass: '' },
+  xl:        { apn: 'internet', user: '', pass: '' },
+  xlgprs:    { apn: 'www.xlgprs.net', user: '', pass: '' },
+  axis:      { apn: 'axis', user: '', pass: '' },
+  smartfren: { apn: 'smartfren4g', user: '', pass: '' },
+};
+
+function applyOperatorPreset(){
+  const op = document.getElementById('cSimOp').value;
+  const adv = document.getElementById('advApn');
+  if(op === 'custom'){
+    adv.open = true;
+    return;
+  }
+  const p = ID_OPERATORS[op];
+  if(p){
+    document.getElementById('cSimApn').value = p.apn;
+    document.getElementById('cSimUser').value = p.user;
+    document.getElementById('cSimPass').value = p.pass;
+  }
+}
+
+function matchOperatorKey(apn){
+  const a = (apn || '').trim().toLowerCase();
+  if(a === 'internet') return 'telkomsel';
+  if(a === 'indosatgprs') return 'indosat';
+  if(a === '3data') return 'tri';
+  if(a === 'www.xlgprs.net') return 'xlgprs';
+  if(a === 'axis') return 'axis';
+  if(a === 'smartfren4g') return 'smartfren';
+  return 'custom';
+}
+
 function populateCfgForm(c){
   document.getElementById('cNetMode').value = c.net_mode || 'auto';
   document.getElementById('cSimApn').value = c.sim_apn || 'internet';
+  document.getElementById('cSimOp').value = matchOperatorKey(c.sim_apn);
   document.getElementById('cSimUser').value = c.sim_user || '';
   document.getElementById('cSimPass').value = '';
   document.getElementById('cStaSsid').value = c.sta_ssid || '';
@@ -1548,7 +1693,8 @@ async function poll(){
     renderBars(j.sim_csq, j.sim_connected);
     document.getElementById('simStatus').textContent = j.sim_connected
       ? ((j.sim_operator || '4G') + ' (CSQ ' + j.sim_csq + ')')
-      : (j.sim_ready ? 'Mencari jaringan' : 'Offline');
+      : (j.sim_ready ? 'SIM ' + (j.sim_card || '') : 'Offline');
+    document.getElementById('simDiag').textContent = j.sim_diag || '';
 
     const st = document.getElementById('staStatus');
     st.textContent = j.sta_connected ? ('WiFi ' + j.sta_ip) : 'WiFi Off';
@@ -1669,6 +1815,16 @@ async function testCloud(){
   }catch(e){ toast(false,'Gagal kirim'); }
 }
 
+async function testSim(){
+  toast(true,'Mengecek & menyambung SIM7600G-H...');
+  try{
+    const r = await fetch('/api/sim-reconnect',{method:'POST'});
+    const j = await r.json();
+    toast(j.success, j.message || 'Selesai');
+    poll();
+  }catch(e){ toast(false,'Gagal tes SIM7600'); }
+}
+
 async function resetCfg(){
   try{
     const r = await fetch('/api/config/reset',{method:'POST'});
@@ -1729,31 +1885,23 @@ void setup() {
   }
 
   // Mode WiFi Hybrid: Local AP (http://atamagri.gh) + STA opsional
+  // Kunci channel AP & matikan autoReconnect STA agar SSID Atamagri-Greenhouse selalu muncul stabil!
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
+  WiFi.setSleep(false);
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  delay(200);
+  bool apStarted = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
+  delay(250);
 
   IPAddress apIP = WiFi.softAPIP();
+  Serial.println("\n[AP] SoftAP '" + String(AP_SSID) + "' " + (apStarted ? "AKTIF" : "GAGAL") + " | IP: " + apIP.toString());
+
   dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(DNS_PORT, "*", apIP);
 
   if (MDNS.begin("atamagri")) {
     MDNS.addService("http", "tcp", 80);
   }
-
-  connectStaWiFi();
-
-  // Inisialisasi SIM7600G-H (non-fatal jika SIM/modem belum siap)
-  if (cfg.netMode != "wifi") {
-    initAndConnectSim7600(true);
-  }
-
-  Serial.println("\n=== ATAMAGRI GREENHOUSE (ESP32 + SIM7600G-H 4G + AP) ===");
-  Serial.print("Local WiFi : "); Serial.println(AP_SSID);
-  Serial.print("Local URL  : http://"); Serial.println(LOCAL_DOMAIN);
-  Serial.print("Cloud API  : "); Serial.println(cfg.cloudUrl);
-  Serial.println("Pins: Soil=32,33,34 | DHT22=18 | Relay=19 | I2C=21,22 | SIM=RX16,TX17,PWR5,RST4");
-  Serial.println("-------------------------------------------------");
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/sensor-data", HTTP_GET, handleApiSensorData);
@@ -1765,6 +1913,8 @@ void setup() {
   server.on("/api/config/reset", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/cloud-test", HTTP_POST, handleApiCloudTest);
   server.on("/api/cloud-test", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
+  server.on("/api/sim-reconnect", HTTP_POST, handleApiSimReconnect);
+  server.on("/api/sim-reconnect", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/relay", HTTP_POST, handleApiRelay);
   server.on("/api/relay", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.onNotFound([]() {
@@ -1773,6 +1923,21 @@ void setup() {
   });
   server.begin();
 
+  connectStaWiFi();
+
+  // Inisialisasi SIM7600G-H setelah AP & WebServer aktif
+  if (cfg.netMode != "wifi") {
+    initAndConnectSim7600(true);
+  }
+
+  Serial.println("\n=== ATAMAGRI GREENHOUSE (ESP32 + SIM7600G-H 4G + AP) ===");
+  Serial.print("Local WiFi : "); Serial.println(AP_SSID);
+  Serial.print("Local URL  : http://"); Serial.println(LOCAL_DOMAIN);
+  Serial.print("Local IP   : http://"); Serial.println(apIP);
+  Serial.print("Cloud API  : "); Serial.println(cfg.cloudUrl);
+  Serial.println("Pins: Soil=32,33,34 | DHT22=18 | Relay=19 | I2C=21,22 | SIM=RX16,TX17,PWR5,RST4");
+  Serial.println("-------------------------------------------------");
+
   readSensors();
   updateLcdDisplay();
 }
@@ -1780,6 +1945,7 @@ void setup() {
 void loop() {
   dnsServer.processNextRequest();
   server.handleClient();
+  maintainStaWiFi();
 
   unsigned long now = millis();
 
@@ -1795,20 +1961,21 @@ void loop() {
     updateLcdDisplay();
   }
 
-  // 3. Reconnect WiFi STA jika SSID diisi
-  if (cfg.netMode != "sim" && cfg.staSsid.length() > 0 && WiFi.status() != WL_CONNECTED && (now - lastStaRetryMs >= 30000)) {
+  // 3. Reconnect WiFi STA berkala (setiap 60 detik, max 10 detik scan agar AP tetap stabil)
+  if (cfg.netMode != "sim" && cfg.staSsid.length() > 0 && WiFi.status() != WL_CONNECTED && !staConnecting && (now - lastStaRetryMs >= 60000)) {
     connectStaWiFi();
   }
 
-  // 4. Refresh status & reconnect SIM7600G-H jika terputus
+  // 4. Refresh status & reconnect SIM7600G-H (interval 90 detik agar tidak memblokir WebServer AP)
   if (cfg.netMode != "wifi") {
-    if (simModemReady && (now - lastSimPollMs >= 15000)) {
+    if (simModemReady && (now - lastSimPollMs >= 20000)) {
       lastSimPollMs = now;
       refreshSimStatus();
     }
-    if (forceSimReconnect || (!simGprsConnected && (now - lastSimRetryMs >= 45000))) {
+    if (forceSimReconnect || (!simGprsConnected && (now - lastSimRetryMs >= 90000))) {
+      bool pulse = forceSimReconnect;
       forceSimReconnect = false;
-      initAndConnectSim7600(!simModemReady);
+      initAndConnectSim7600(pulse);
     }
   }
 
