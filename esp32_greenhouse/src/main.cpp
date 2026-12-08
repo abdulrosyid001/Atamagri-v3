@@ -48,6 +48,10 @@ const int PIN_SOIL_3 = 34;
 const int RELAY_PIN = 19;
 const bool RELAY_ACTIVE_LOW = false; // Ubah ke true jika modul relay aktif saat LOW
 
+// --- PIN I2C BERSAMA (RTC DS3231, BH1750, INA219, LCD 16x2) ---
+#define I2C_SDA 21
+#define I2C_SCL 22
+
 // --- PIN SIM7600G-H ---
 #define SIM_TX 17
 #define SIM_RX 16
@@ -64,6 +68,7 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 bool rtcOk = false;
 bool bh1750Ok = false;
+uint8_t bh1750Addr = 0x23;
 bool ina219Ok = false;
 bool lcdOk = false;
 
@@ -77,6 +82,8 @@ bool simModemReady = false;
 bool simGprsConnected = false;
 int simSignalCsq = 99;
 long simDetectedBaud = SIM_BAUD;
+int simActiveRx = SIM_RX;
+int simActiveTx = SIM_TX;
 String simOperator = "";
 String simLocalIp = "";
 String simDiagMsg = "Belum diinisialisasi";
@@ -85,7 +92,8 @@ String simCardState = "UNKNOWN";
 // WiFi STA non-blocking connect guard (prevents STA scan from killing SoftAP!)
 bool staConnecting = false;
 unsigned long staConnectStartMs = 0;
-const unsigned long STA_CONNECT_TIMEOUT_MS = 10000;
+const unsigned long STA_CONNECT_TIMEOUT_MS = 20000;
+String staDiagMsg = "Belum diatur";
 
 // --- WEB SERVER, DNS & NVS STORAGE ---
 WebServer server(80);
@@ -187,6 +195,47 @@ bool checkI2CAddress(uint8_t addr) {
   return (Wire.endTransmission() == 0);
 }
 
+void scanI2CBus() {
+  Serial.println("[I2C] Memindai bus I2C (SDA=" + String(I2C_SDA) + ", SCL=" + String(I2C_SCL) + ")...");
+  int found = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    if (checkI2CAddress(addr)) {
+      found++;
+      String name = "Perangkat I2C";
+      if (addr == 0x23 || addr == 0x5C) name = "BH1750 (Sensor Cahaya)";
+      else if (addr == 0x27 || addr == 0x3F) name = "LCD 16x2 I2C";
+      else if (addr == 0x40 || addr == 0x41 || addr == 0x44 || addr == 0x45) name = "INA219 (Arus/Tegangan)";
+      else if (addr == 0x68) name = "RTC DS3231";
+      else if (addr == 0x57) name = "EEPROM AT24C32 (pada modul RTC)";
+      char hexBuf[8];
+      snprintf(hexBuf, sizeof(hexBuf), "0x%02X", addr);
+      Serial.println("  -> Terdeteksi " + String(hexBuf) + " : " + name);
+    }
+  }
+  if (found == 0) {
+    Serial.println("  -> Tidak ada perangkat I2C ditemukan! Cek kabel SDA(21), SCL(22), VCC, GND.");
+  }
+}
+
+bool initBH1750() {
+  // Cek alamat default 0x23 (ADDR ke GND/kosong) lalu fallback 0x5C (ADDR ke 3.3V)
+  const uint8_t addrs[2] = {0x23, 0x5C};
+  for (int i = 0; i < 2; i++) {
+    if (checkI2CAddress(addrs[i])) {
+      if (lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE, addrs[i], &Wire)) {
+        bh1750Addr = addrs[i];
+        bh1750Ok = true;
+        char hexBuf[8];
+        snprintf(hexBuf, sizeof(hexBuf), "0x%02X", bh1750Addr);
+        Serial.println("[I2C] BH1750 aktif di alamat " + String(hexBuf));
+        return true;
+      }
+    }
+  }
+  bh1750Ok = false;
+  return false;
+}
+
 String getISOTimestamp() {
   // 1. Prioritaskan waktu NTP bila sudah sinkron
   struct tm timeinfo;
@@ -220,7 +269,8 @@ String getISOTimestamp() {
 
 String getFormattedClock() {
   if (rtcOk) {
-    DateTime now = rtc.now();
+    // Tampilkan WIB (UTC+7) pada LCD & Serial, sementara RTC tetap menyimpan UTC untuk ISO timestamp
+    DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
     char buf[24];
     snprintf(buf, sizeof(buf), "%02d/%02d/%04d %02d:%02d:%02d",
              now.day(), now.month(), now.year(),
@@ -309,13 +359,36 @@ void resetConfigToDefault() {
 }
 
 // --- WIFI STA (Dibatasi timeout agar tidak mengganggu SoftAP) ---
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    staConnecting = false;
+    staDiagMsg = "Terhubung (" + WiFi.localIP().toString() + ")";
+    Serial.println("[STA] WiFi Internet terhubung! IP: " + WiFi.localIP().toString());
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    if (r == 201) staDiagMsg = "SSID tidak ditemukan (cek nama & 2.4GHz)";
+    else if (r == 202 || r == 15 || r == 204) staDiagMsg = "Password salah / autentikasi gagal (" + String(r) + ")";
+    else if (cfg.staSsid.length() > 0) staDiagMsg = "Terputus (kode " + String(r) + ")";
+    Serial.println("[STA] Disconnected, reason=" + String(r) + " -> " + staDiagMsg);
+  }
+}
+
 void connectStaWiFi() {
   if (cfg.staSsid.length() == 0 || cfg.netMode == "sim") {
     staConnecting = false;
+    staDiagMsg = (cfg.staSsid.length() == 0) ? "Belum diatur" : "Mode SIM";
     return;
   }
   Serial.println("[STA] Menghubungkan ke WiFi Internet: " + cfg.staSsid);
-  WiFi.begin(cfg.staSsid.c_str(), cfg.staPass.c_str());
+  staDiagMsg = "Menghubungkan ke " + cfg.staSsid + "...";
+  WiFi.disconnect(false);
+  delay(80);
+  WiFi.setMinSecurity(WIFI_AUTH_OPEN);
+  if (cfg.staPass.length() > 0) {
+    WiFi.begin(cfg.staSsid.c_str(), cfg.staPass.c_str());
+  } else {
+    WiFi.begin(cfg.staSsid.c_str());
+  }
   staConnecting = true;
   staConnectStartMs = millis();
   lastStaRetryMs = millis();
@@ -325,22 +398,25 @@ void maintainStaWiFi() {
   if (!staConnecting) return;
   if (WiFi.status() == WL_CONNECTED) {
     staConnecting = false;
-    Serial.println("[STA] WiFi Internet terhubung! IP: " + WiFi.localIP().toString());
+    staDiagMsg = "Terhubung (" + WiFi.localIP().toString() + ")";
     return;
   }
-  // Hentikan scan STA setelah 10 detik agar radio kembali stabil memancarkan AP Atamagri-Greenhouse
+  // Hentikan scan STA setelah 20 detik agar radio kembali stabil memancarkan AP Atamagri-Greenhouse
   if (millis() - staConnectStartMs >= STA_CONNECT_TIMEOUT_MS) {
     staConnecting = false;
     WiFi.disconnect(false);
-    Serial.println("[STA] WiFi '" + cfg.staSsid + "' tidak ditemukan, menghentikan scan agar AP tetap stabil.");
+    if (staDiagMsg.startsWith("Menghubungkan")) {
+      staDiagMsg = "Timeout konek ke " + cfg.staSsid;
+    }
+    Serial.println("[STA] Timeout koneksi '" + cfg.staSsid + "', menghentikan scan agar AP tetap stabil.");
   }
 }
 
 // --- SIM7600G-H MODEM MANAGEMENT ---
 void powerOnSim7600() {
   Serial.println("[SIM7600] Pulse PWRKEY (GPIO " + String(SIM_PWRKEY) + ")...");
-  pinMode(SIM_RESET, OUTPUT);
-  digitalWrite(SIM_RESET, LOW);
+  // PENTING: Jangan tarik SIM_RESET ke LOW (pada banyak board SIM7600, RESET aktif LOW!)
+  pinMode(SIM_RESET, INPUT);
 
   pinMode(SIM_PWRKEY, OUTPUT);
   digitalWrite(SIM_PWRKEY, LOW);
@@ -348,25 +424,62 @@ void powerOnSim7600() {
   digitalWrite(SIM_PWRKEY, HIGH);
   delay(1200);
   digitalWrite(SIM_PWRKEY, LOW);
-  delay(2500);
+  // SIM7600 butuh ~6-8 detik dari kondisi mati untuk siap merespons AT
+  delay(5000);
+}
+
+bool serialAtStarted = false;
+
+bool tryAtOnPins(int rxPin, int txPin, long baud, int tries) {
+  if (serialAtStarted) {
+    SerialAT.end();
+    delay(50);
+  }
+  SerialAT.begin(baud, SERIAL_8N1, rxPin, txPin);
+  serialAtStarted = true;
+  delay(250);
+  while (SerialAT.available()) SerialAT.read();
+
+  for (int t = 0; t < tries; t++) {
+    SerialAT.print("AT\r\n");
+    unsigned long start = millis();
+    String rx = "";
+    while (millis() - start < 500) {
+      while (SerialAT.available()) {
+        char c = SerialAT.read();
+        if (rx.length() < 120) rx += c;
+      }
+      if (rx.indexOf("OK") >= 0) {
+        simActiveRx = rxPin;
+        simActiveTx = txPin;
+        simDetectedBaud = baud;
+        Serial.println("[SIM7600] AT OK! (RX=" + String(rxPin) + ", TX=" + String(txPin) + ", " + String(baud) + " bps)");
+        return true;
+      }
+    }
+    delay(100);
+  }
+  return false;
 }
 
 bool probeSimBaudrate() {
-  const long bauds[] = {115200, 9600, 57600};
-  for (int i = 0; i < 3; i++) {
-    SerialAT.end();
-    delay(50);
-    SerialAT.begin(bauds[i], SERIAL_8N1, SIM_RX, SIM_TX);
-    delay(150);
-    if (modem.testAT(1200)) {
-      simDetectedBaud = bauds[i];
-      Serial.println("[SIM7600] Respons AT OK pada " + String(bauds[i]) + " bps!");
-      return true;
-    }
+  // 1. Utama: pin PCB Atamagri (RX=16, TX=17) @ 115200 lalu 9600
+  if (tryAtOnPins(SIM_RX, SIM_TX, 115200, 5)) return true;
+  if (tryAtOnPins(SIM_RX, SIM_TX, 9600, 2)) return true;
+  // 2. Jika TX/RX tertukar di 16/17
+  if (tryAtOnPins(SIM_TX, SIM_RX, 115200, 2)) {
+    Serial.println("[SIM7600] Info: pin TX/RX 16-17 terbalik, otomatis disesuaikan.");
+    return true;
   }
-  // Kembalikan ke default 115200
-  SerialAT.end();
+  // 3. Fallback pin panduan IoT Bhai (RX=27, TX=26) jika kabel dipindah ke sana
+  if (tryAtOnPins(27, 26, 115200, 2)) {
+    Serial.println("[SIM7600] Info: terdeteksi di pin RX=27, TX=26.");
+    return true;
+  }
+  // Kembalikan ke default 16/17 @ 115200
+  if (serialAtStarted) SerialAT.end();
   SerialAT.begin(SIM_BAUD, SERIAL_8N1, SIM_RX, SIM_TX);
+  serialAtStarted = true;
   return false;
 }
 
@@ -387,6 +500,40 @@ void refreshSimStatus() {
   if (simGprsConnected) {
     simDiagMsg = "4G Terhubung (" + (simOperator.length() ? simOperator : "OK") + ", CSQ " + String(simSignalCsq) + ")";
   }
+}
+
+// Helper: kirim perintah AT dan kembalikan respons singkat
+String sendRawAT(const char* cmd, unsigned long timeoutMs = 1500) {
+  while (SerialAT.available()) SerialAT.read();
+  SerialAT.print(cmd);
+  SerialAT.print("\r\n");
+  unsigned long start = millis();
+  String resp = "";
+  while (millis() - start < timeoutMs) {
+    while (SerialAT.available()) {
+      resp += (char)SerialAT.read();
+    }
+    if (resp.indexOf("\r\nOK\r\n") >= 0 || resp.indexOf("ERROR") >= 0) break;
+    delay(10);
+  }
+  resp.trim();
+  return resp;
+}
+
+bool isRegisteredOnAnyTech() {
+  // Cek 4G LTE (+CEREG), 2G/3G (+CGREG), CS (+CREG), dan status cell (+CPSI)
+  const char* cmds[] = {"AT+CEREG?", "AT+CGREG?", "AT+CREG?"};
+  for (int i = 0; i < 3; i++) {
+    String r = sendRawAT(cmds[i], 800);
+    if (r.indexOf(",1") >= 0 || r.indexOf(",5") >= 0) {
+      return true;
+    }
+  }
+  String cpsi = sendRawAT("AT+CPSI?", 800);
+  if (cpsi.indexOf("LTE,Online") >= 0 || cpsi.indexOf("WCDMA,Online") >= 0 || cpsi.indexOf("GSM,Online") >= 0) {
+    return true;
+  }
+  return false;
 }
 
 bool initAndConnectSim7600(bool doPowerPulse) {
@@ -419,6 +566,25 @@ bool initAndConnectSim7600(bool doPowerPulse) {
   String info = modem.getModemInfo();
   Serial.println("[SIM7600] Modem Info: " + info);
 
+  // Aktifkan pesan error detail & cek kondisi radio
+  sendRawAT("AT+CMEE=2", 1000);
+  String cfun = sendRawAT("AT+CFUN?", 1000);
+  if (cfun.indexOf("+CFUN: 1") < 0) {
+    Serial.println("[SIM7600] CFUN bukan 1 (" + cfun + "), set AT+CFUN=1...");
+    Serial.println("[SIM7600] AT+CFUN=1 -> " + sendRawAT("AT+CFUN=1", 4000));
+  }
+  sendRawAT("AT+CNMP=2", 1000);
+  String pdpCmd = "AT+CGDCONT=1,\"IP\",\"" + cfg.simApn + "\"";
+  sendRawAT(pdpCmd.c_str(), 1000);
+
+  String copsCheck = sendRawAT("AT+COPS?", 1000);
+  if (copsCheck.indexOf("+COPS: 2") >= 0) {
+    Serial.println("[SIM7600] Mode +COPS: 2 terdeteksi, kirim AT+COPS=0...");
+    String copsRes = sendRawAT("AT+COPS=0", 15000);
+    copsRes.replace("\r\n", " ");
+    Serial.println("[SIM7600] AT+COPS=0 -> " + copsRes);
+  }
+
   // Cek status kartu SIM (CPIN)
   SimStatus simSt = modem.getSimStatus();
   if (simSt == SIM_READY) {
@@ -437,11 +603,35 @@ bool initAndConnectSim7600(bool doPowerPulse) {
   }
 
   simSignalCsq = modem.getSignalQuality();
-  Serial.println("[SIM7600] Menunggu jaringan seluler (CSQ awal=" + String(simSignalCsq) + ")...");
-  if (!modem.waitForNetwork(15000L)) {
+  Serial.println("[SIM7600] Menunggu registrasi jaringan 4G/3G/2G (CSQ awal=" + String(simSignalCsq) + ")...");
+
+  bool regOk = false;
+  unsigned long regStart = millis();
+  while (millis() - regStart < 20000L) {
+    if (isRegisteredOnAnyTech()) {
+      regOk = true;
+      break;
+    }
+    delay(1000);
+  }
+
+  // Log status detail untuk diagnostik
+  String cereg = sendRawAT("AT+CEREG?", 800);
+  String cgreg = sendRawAT("AT+CGREG?", 800);
+  String creg  = sendRawAT("AT+CREG?", 800);
+  String cops  = sendRawAT("AT+COPS?", 1000);
+  String cpsi  = sendRawAT("AT+CPSI?", 1000);
+  String ceer  = sendRawAT("AT+CEER", 1000);
+  cereg.replace("\r\n", " "); cgreg.replace("\r\n", " "); creg.replace("\r\n", " ");
+  cops.replace("\r\n", " "); cpsi.replace("\r\n", " "); ceer.replace("\r\n", " ");
+  Serial.println("[SIM7600] " + cereg + " | " + cgreg + " | " + creg);
+  Serial.println("[SIM7600] " + cops + " | " + cpsi);
+  Serial.println("[SIM7600] CEER: " + ceer);
+
+  if (!regOk) {
     simGprsConnected = false;
     simSignalCsq = modem.getSignalQuality();
-    simDiagMsg = "Belum dapat sinyal seluler (CSQ=" + String(simSignalCsq) + ", cek antena 4G)";
+    simDiagMsg = "Belum terdaftar jaringan (CSQ=" + String(simSignalCsq) + ", cek registrasi/kuota SIM)";
     Serial.println("[SIM7600] " + simDiagMsg);
     return false;
   }
@@ -832,11 +1022,22 @@ void readSensors() {
 
   float lux = 0.0f;
   bool lOk = false;
+  if (!bh1750Ok) {
+    // Coba deteksi ulang otomatis jika BH1750 baru saja dipasang di bus I2C
+    static unsigned long lastBhRetryMs = 0;
+    if (millis() - lastBhRetryMs >= 10000) {
+      lastBhRetryMs = millis();
+      initBH1750();
+    }
+  }
   if (bh1750Ok) {
     float rawLux = lightMeter.readLightLevel();
     if (!isnan(rawLux) && rawLux >= 0.0f) {
       lux = round(rawLux * 10.0f) / 10.0f;
       lOk = true;
+    } else {
+      // Jika pembacaan gagal (misal kabel sempat longgar), re-init pada siklus berikutnya
+      bh1750Ok = false;
     }
   }
 
@@ -919,7 +1120,7 @@ void updateLcdDisplay() {
   } else if (lcdPage == 1) {
     lcd.setCursor(0, 0);
     if (rtcOk) {
-      DateTime now = rtc.now();
+      DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
       char tbuf[17];
       snprintf(tbuf, sizeof(tbuf), "Jam: %02d:%02d:%02d", now.hour(), now.minute(), now.second());
       lcd.print(tbuf);
@@ -973,6 +1174,7 @@ void fillConfigJson(JsonObject c) {
   c["sim_user"] = cfg.simUser;
   c["sim_pass_set"] = cfg.simPass.length() > 0;
   c["sta_ssid"] = cfg.staSsid;
+  c["sta_pass"] = cfg.staPass;
   c["sta_pass_set"] = cfg.staPass.length() > 0;
   c["cloud_enabled"] = cfg.cloudEnabled;
   c["cloud_url"] = cfg.cloudUrl;
@@ -991,6 +1193,7 @@ void handleApiSensorData() {
   doc["clients"] = WiFi.softAPgetStationNum();
   doc["sta_connected"] = (WiFi.status() == WL_CONNECTED);
   doc["sta_ip"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+  doc["sta_diag"] = staDiagMsg;
   doc["sim_ready"] = simModemReady;
   doc["sim_connected"] = simGprsConnected;
   doc["sim_csq"] = simSignalCsq;
@@ -1121,6 +1324,7 @@ void handleApiPostConfig() {
 
   if (doc.containsKey("sta_ssid")) {
     String newSsid = doc["sta_ssid"].as<String>();
+    newSsid.trim();
     if (newSsid != cfg.staSsid) {
       cfg.staSsid = newSsid;
       wifiChanged = true;
@@ -1128,7 +1332,7 @@ void handleApiPostConfig() {
   }
   if (doc.containsKey("sta_pass")) {
     String newPass = doc["sta_pass"].as<String>();
-    if (newPass.length() > 0 && newPass != cfg.staPass) {
+    if (newPass != cfg.staPass) {
       cfg.staPass = newPass;
       wifiChanged = true;
     }
@@ -1202,6 +1406,26 @@ void handleApiCloudTest() {
   resp["transport"] = lastCloudTransport;
   String out;
   serializeJson(resp, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiWifiScan() {
+  sendCorsHeaders();
+  int n = WiFi.scanNetworks(false, false);
+  DynamicJsonDocument doc(2048);
+  doc["success"] = true;
+  JsonArray arr = doc.createNestedArray("networks");
+  int limit = (n > 12) ? 12 : n;
+  for (int i = 0; i < limit; i++) {
+    JsonObject net = arr.createNestedObject();
+    net["ssid"] = WiFi.SSID(i);
+    net["rssi"] = WiFi.RSSI(i);
+    net["ch"] = WiFi.channel(i);
+    net["open"] = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+  }
+  WiFi.scanDelete();
+  String out;
+  serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
 
@@ -1478,8 +1702,15 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
             <option value="custom">Custom (Isi APN Manual)</option>
           </select>
         </div>
-        <div class="field"><label for="cStaSsid">WiFi Internet (Opsional, kosongkan jika pakai 4G)</label><input id="cStaSsid" placeholder="Kosongkan jika tidak pakai WiFi"></div>
-        <div class="field"><label for="cStaPass">Password WiFi</label><input id="cStaPass" type="password"></div>
+        <div class="field">
+          <label for="cStaSsid">WiFi Internet 2.4GHz</label>
+          <div class="row">
+            <input id="cStaSsid" placeholder="Nama WiFi / Hotspot" style="flex:1">
+            <button type="button" class="btn sm" onclick="scanWifi()">Scan WiFi</button>
+          </div>
+          <div id="wifiList" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px"></div>
+        </div>
+        <div class="field"><label for="cStaPass">Password WiFi (terlihat)</label><input id="cStaPass" type="text" autocomplete="off" placeholder="Kosongkan jika tanpa password"></div>
         <div class="field"><label for="cCloudUrl">Cloud URL</label><input id="cCloudUrl"></div>
         <div class="field"><label for="cCloudInt">Interval Kirim (ms)</label><input id="cCloudInt" type="number" min="5000" max="300000" step="1000"></div>
       </div>
@@ -1489,7 +1720,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         <div class="grid g3" style="margin-top:10px">
           <div class="field" style="margin-bottom:0"><label for="cSimApn">APN</label><input id="cSimApn" placeholder="internet"></div>
           <div class="field" style="margin-bottom:0"><label for="cSimUser">Username (kosongkan)</label><input id="cSimUser" placeholder="Kosong"></div>
-          <div class="field" style="margin-bottom:0"><label for="cSimPass">Password (kosongkan)</label><input id="cSimPass" type="password" placeholder="Kosong"></div>
+          <div class="field" style="margin-bottom:0"><label for="cSimPass">Password (kosongkan)</label><input id="cSimPass" type="text" autocomplete="off" placeholder="Kosong"></div>
         </div>
       </details>
 
@@ -1661,7 +1892,7 @@ function populateCfgForm(c){
   document.getElementById('cSimUser').value = c.sim_user || '';
   document.getElementById('cSimPass').value = '';
   document.getElementById('cStaSsid').value = c.sta_ssid || '';
-  document.getElementById('cStaPass').value = '';
+  document.getElementById('cStaPass').value = c.sta_pass || '';
   document.getElementById('cCloudUrl').value = c.cloud_url || '';
   document.getElementById('cCloudInt').value = c.cloud_interval_ms || 30000;
   document.getElementById('cCloudEn').checked = !!c.cloud_enabled;
@@ -1697,7 +1928,7 @@ async function poll(){
     document.getElementById('simDiag').textContent = j.sim_diag || '';
 
     const st = document.getElementById('staStatus');
-    st.textContent = j.sta_connected ? ('WiFi ' + j.sta_ip) : 'WiFi Off';
+    st.textContent = j.sta_connected ? ('WiFi ' + j.sta_ip) : (j.sta_diag || 'WiFi Off');
     st.className = 'badge ' + (j.sta_connected ? 'b-ok' : 'b-muted');
     document.getElementById('cloudStatus').textContent = j.cloud_msg || '-';
 
@@ -1825,6 +2056,29 @@ async function testSim(){
   }catch(e){ toast(false,'Gagal tes SIM7600'); }
 }
 
+async function scanWifi(){
+  const box = document.getElementById('wifiList');
+  box.innerHTML = '<span style="font-size:12px;color:var(--muted)">Memindai WiFi 2.4GHz...</span>';
+  try{
+    const r = await fetch('/api/wifi-scan');
+    const j = await r.json();
+    if(!j.networks || !j.networks.length){
+      box.innerHTML = '<span style="font-size:12px;color:var(--muted)">Tidak ada WiFi 2.4GHz ditemukan</span>';
+      return;
+    }
+    box.innerHTML = '';
+    j.networks.forEach(n=>{
+      if(!n.ssid) return;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn sm';
+      b.textContent = n.ssid + ' (' + n.rssi + ' dBm)';
+      b.onclick = ()=>{ document.getElementById('cStaSsid').value = n.ssid; toast(true,'Dipilih: ' + n.ssid); };
+      box.appendChild(b);
+    });
+  }catch(e){ box.innerHTML = '<span style="font-size:12px;color:var(--danger)">Gagal scan WiFi</span>'; }
+}
+
 async function resetCfg(){
   try{
     const r = await fetch('/api/config/reset',{method:'POST'});
@@ -1854,8 +2108,12 @@ void setup() {
   pinMode(RELAY_PIN, OUTPUT);
   setRelayOutput(false);
 
-  // Inisialisasi I2C & Sensor
-  Wire.begin(21, 22);
+  // Inisialisasi I2C Bersama (SDA=21, SCL=22 @ 100kHz) & Sensor
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+  delay(100);
+  scanI2CBus();
+
   dht.begin();
 
   rtcOk = rtc.begin();
@@ -1866,8 +2124,9 @@ void setup() {
     rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
   }
 
-  bh1750Ok = lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE);
-  if (!bh1750Ok) Serial.println("[I2C] BH1750 tidak terdeteksi.");
+  if (!initBH1750()) {
+    Serial.println("[I2C] BH1750 tidak terdeteksi di 0x23 maupun 0x5C (cek VCC 3.3V, GND, SDA=21, SCL=22).");
+  }
 
   ina219Ok = ina219.begin();
   if (!ina219Ok) Serial.println("[I2C] INA219 tidak terdeteksi.");
@@ -1889,6 +2148,7 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
+  WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_AP_STA);
   bool apStarted = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 4);
   delay(250);
@@ -1915,6 +2175,8 @@ void setup() {
   server.on("/api/cloud-test", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/sim-reconnect", HTTP_POST, handleApiSimReconnect);
   server.on("/api/sim-reconnect", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
+  server.on("/api/wifi-scan", HTTP_GET, handleApiWifiScan);
+  server.on("/api/wifi-scan", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/relay", HTTP_POST, handleApiRelay);
   server.on("/api/relay", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.onNotFound([]() {
@@ -1940,12 +2202,29 @@ void setup() {
 
   readSensors();
   updateLcdDisplay();
+
+  // Jika 4G SIM7600 atau WiFi sudah siap saat boot, langsung kirim 1x telemetri uji ke Cloud
+  if (cfg.cloudEnabled && (simGprsConnected || WiFi.status() == WL_CONNECTED)) {
+    lastCloudSendMs = millis();
+    sendToCloud();
+  }
 }
 
 void loop() {
   dnsServer.processNextRequest();
   server.handleClient();
   maintainStaWiFi();
+
+  // Serial AT Passthrough untuk diagnostik cepat (ketik AT... di Serial Monitor)
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd.startsWith("AT") || cmd.startsWith("at")) {
+      Serial.println("[AT>>] " + cmd);
+      String r = sendRawAT(cmd.c_str(), 10000);
+      Serial.println("[AT<<] " + r);
+    }
+  }
 
   unsigned long now = millis();
 
