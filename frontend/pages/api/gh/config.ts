@@ -25,7 +25,7 @@ export interface CloudGreenhouseConfig {
 export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhouseConfig {
   return {
     device_id: deviceId,
-    send_interval_ms: 15000,
+    send_interval_ms: 10000,
     dry_1: 3200,
     wet_1: 1200,
     dry_2: 3200,

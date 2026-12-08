@@ -175,11 +175,13 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
       }
     }
 
-    // Tambah timestamp server - keep original timestamp from ESP32
+    // Tambah timestamp server dalam WIB (UTC+7) - keep original timestamp from ESP32
+    const wibMs = Date.now() + 7 * 60 * 60 * 1000;
+    const receivedAtWib = new Date(wibMs).toISOString().replace('Z', '+07:00');
     const sensorRecord = {
       ...normalizedData,
       server_timestamp: serverTimestamp(),
-      received_at: new Date().toISOString()
+      received_at: receivedAtWib
     };
 
     // Log sensor values
