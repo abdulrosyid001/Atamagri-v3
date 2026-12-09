@@ -49,8 +49,8 @@ export const AI_MIN_INTERVAL_MS = 5 * 60 * 1000;
 /** Data sensor lebih tua dari ini dianggap basi -> pompa tidak diubah */
 const STALE_DATA_MS = 5 * 60 * 1000;
 
-/** Router OpenRouter yang otomatis memilih model gratis yang sedang tersedia */
-const DEFAULT_MODEL = 'openrouter/free';
+/** Model gratis OpenRouter (bisa diganti lewat env OPENROUTER_MODEL) */
+const DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
 
 export function deviceKey(deviceId: string): string {
   return deviceId.replace(/[.#$/[\]]/g, '_');
