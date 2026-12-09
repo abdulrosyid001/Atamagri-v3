@@ -211,7 +211,17 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
       const safeKey = data.device_id.replace(/[.#$/[\]]/g, '_');
       const cfgSnap = await get(ref(db, `greenhouse_config/${safeKey}`));
       if (cfgSnap.exists()) {
-        remoteConfig = cfgSnap.val();
+        // Kirim ke ESP32 hanya field yang dipakai firmware (applyRemoteCloudConfig).
+        // Label & sensor 4-5 tidak dikirim agar balasan tetap muat di buffer JSON 1024 byte firmware.
+        const full = cfgSnap.val() || {};
+        const deviceKeys = [
+          'version', 'send_interval_ms',
+          'dry_1', 'wet_1', 'dry_2', 'wet_2', 'dry_3', 'wet_3',
+          'soil_dry_min', 'soil_wet_max', 'temp_max', 'humidity_max',
+        ];
+        remoteConfig = Object.fromEntries(
+          deviceKeys.filter((k) => full[k] !== undefined).map((k) => [k, full[k]])
+        );
       }
     } catch (cfgErr) {
       console.warn('Could not fetch greenhouse_config:', cfgErr);

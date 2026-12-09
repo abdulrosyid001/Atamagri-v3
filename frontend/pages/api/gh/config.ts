@@ -11,6 +11,10 @@ export interface CloudGreenhouseConfig {
   wet_2: number;
   dry_3: number;
   wet_3: number;
+  dry_4: number;
+  wet_4: number;
+  dry_5: number;
+  wet_5: number;
   soil_dry_min: number;
   soil_wet_max: number;
   temp_max: number;
@@ -18,6 +22,8 @@ export interface CloudGreenhouseConfig {
   label_1: string;
   label_2: string;
   label_3: string;
+  label_4: string;
+  label_5: string;
   version: number;
   updated_at: string;
 }
@@ -32,6 +38,10 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
     wet_2: 1200,
     dry_3: 3200,
     wet_3: 1200,
+    dry_4: 3200,
+    wet_4: 1200,
+    dry_5: 3200,
+    wet_5: 1200,
     soil_dry_min: 30,
     soil_wet_max: 75,
     temp_max: 35,
@@ -39,6 +49,8 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
     label_1: 'Soil Sensor 1 (Pin 32)',
     label_2: 'Soil Sensor 2 (Pin 33)',
     label_3: 'Soil Sensor 3 (Pin 34)',
+    label_4: 'Soil Sensor 4',
+    label_5: 'Soil Sensor 5',
     version: 1,
     updated_at: new Date().toISOString(),
   };
@@ -93,6 +105,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         wet_2: clamp(b.wet_2, 0, 4095, current.wet_2),
         dry_3: clamp(b.dry_3, 0, 4095, current.dry_3),
         wet_3: clamp(b.wet_3, 0, 4095, current.wet_3),
+        dry_4: clamp(b.dry_4, 0, 4095, current.dry_4),
+        wet_4: clamp(b.wet_4, 0, 4095, current.wet_4),
+        dry_5: clamp(b.dry_5, 0, 4095, current.dry_5),
+        wet_5: clamp(b.wet_5, 0, 4095, current.wet_5),
         soil_dry_min: clamp(b.soil_dry_min, 0, 100, current.soil_dry_min),
         soil_wet_max: clamp(b.soil_wet_max, 0, 100, current.soil_wet_max),
         temp_max: clamp(b.temp_max, 0, 80, current.temp_max),
@@ -100,6 +116,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         label_1: typeof b.label_1 === 'string' && b.label_1.trim() ? b.label_1.trim() : current.label_1,
         label_2: typeof b.label_2 === 'string' && b.label_2.trim() ? b.label_2.trim() : current.label_2,
         label_3: typeof b.label_3 === 'string' && b.label_3.trim() ? b.label_3.trim() : current.label_3,
+        label_4: typeof b.label_4 === 'string' && b.label_4.trim() ? b.label_4.trim() : current.label_4,
+        label_5: typeof b.label_5 === 'string' && b.label_5.trim() ? b.label_5.trim() : current.label_5,
         version: (current.version || 0) + 1,
         updated_at: new Date().toISOString(),
       };

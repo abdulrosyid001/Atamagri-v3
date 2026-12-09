@@ -22,6 +22,8 @@ import {
   ChevronDown,
   ChevronUp,
   RotateCcw,
+  Gauge,
+  BatteryCharging,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -46,10 +48,14 @@ interface SensorRecord {
   soil_moisture_1?: number;
   soil_moisture_2?: number;
   soil_moisture_3?: number;
+  soil_moisture_4?: number;
+  soil_moisture_5?: number;
   soil_moisture?: number;
   soil_adc_1?: number;
   soil_adc_2?: number;
   soil_adc_3?: number;
+  soil_adc_4?: number;
+  soil_adc_5?: number;
   light_lux?: number;
   sol_voltage_V?: number;
   sol_current_mA?: number;
@@ -70,6 +76,10 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   wet_2: 1200,
   dry_3: 3200,
   wet_3: 1200,
+  dry_4: 3200,
+  wet_4: 1200,
+  dry_5: 3200,
+  wet_5: 1200,
   soil_dry_min: 30,
   soil_wet_max: 75,
   temp_max: 35,
@@ -77,6 +87,8 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   label_1: 'Zona 1',
   label_2: 'Zona 2',
   label_3: 'Zona 3',
+  label_4: 'Soil Sensor 4',
+  label_5: 'Soil Sensor 5',
   version: 1,
   updated_at: '',
 };
@@ -218,9 +230,20 @@ function SoilZoneTrack({
   );
 }
 
+/** Daya PV (W): pakai sol_power_W dari INA219, atau V × I bila tidak dikirim */
+function solarPowerOf(r?: SensorRecord | null): number | undefined {
+  if (!r) return undefined;
+  if (r.sol_power_W != null) return r.sol_power_W;
+  if (r.sol_voltage_V != null && r.sol_current_mA != null) {
+    return (r.sol_voltage_V * r.sol_current_mA) / 1000;
+  }
+  return undefined;
+}
+
 export default function GreenhouseOnlineDashboard() {
   const [activeTab, setActiveTab] = useState<'monitor' | 'config'>('monitor');
   const [chartTab, setChartTab] = useState<'soil' | 'air' | 'light'>('soil');
+  const [solarChartTab, setSolarChartTab] = useState<'power' | 'voltage' | 'current'>('power');
   const [showAllHistory, setShowAllHistory] = useState(false);
 
   const [deviceId, setDeviceId] = useState('ESP32-GH-001');
@@ -290,7 +313,13 @@ export default function GreenhouseOnlineDashboard() {
   const computeAvg = (r?: SensorRecord | null) => {
     if (!r) return undefined;
     if (r.soil_moisture != null) return r.soil_moisture;
-    const vals = [r.soil_moisture_1, r.soil_moisture_2, r.soil_moisture_3].filter(
+    const vals = [
+      r.soil_moisture_1,
+      r.soil_moisture_2,
+      r.soil_moisture_3,
+      r.soil_moisture_4,
+      r.soil_moisture_5,
+    ].filter(
       (v): v is number => typeof v === 'number' && !isNaN(v)
     );
     if (!vals.length) return undefined;
@@ -383,10 +412,40 @@ export default function GreenhouseOnlineDashboard() {
         soil1: r.soil_moisture_1,
         soil2: r.soil_moisture_2,
         soil3: r.soil_moisture_3,
+        soil4: r.soil_moisture_4,
+        soil5: r.soil_moisture_5,
         soilAvg: computeAvg(r),
         lux: r.light_lux,
+        pvVoltage: r.sol_voltage_V,
+        pvCurrent: r.sol_current_mA != null ? r.sol_current_mA / 1000 : undefined,
+        pvPower: solarPowerOf(r),
       };
     });
+
+  // --- Solar Monitoring (INA219) ---
+  const pvVoltage = latest?.sol_voltage_V;
+  const pvCurrentA = latest?.sol_current_mA != null ? latest.sol_current_mA / 1000 : undefined;
+  const pvPower = solarPowerOf(latest);
+  const solarLive = isOnline && pvVoltage != null;
+
+  // Energi hari ini: integrasi trapesium daya (W) terhadap waktu dari data hari ini yang termuat.
+  // Celah antar data > 2 menit diabaikan supaya data yang terputus tidak terhitung berlebihan.
+  const solarToday = (() => {
+    const todayStr = new Date().toDateString();
+    const pts = readings
+      .map((r) => ({ t: new Date(r.received_at || r.timestamp || '').getTime(), p: solarPowerOf(r) }))
+      .filter(
+        (x): x is { t: number; p: number } =>
+          !isNaN(x.t) && x.p != null && new Date(x.t).toDateString() === todayStr
+      )
+      .sort((a, b) => a.t - b.t);
+    let wh = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const dtH = (pts[i].t - pts[i - 1].t) / 3600000;
+      if (dtH > 0 && dtH <= 2 / 60) wh += ((pts[i].p + pts[i - 1].p) / 2) * dtH;
+    }
+    return { kwh: wh / 1000, wh, samples: pts.length };
+  })();
 
   const lightInfo = lightLevelLabel(latest?.light_lux);
   const voltPct =
@@ -744,7 +803,7 @@ export default function GreenhouseOnlineDashboard() {
                 </section>
               )}
 
-              {/* 3 Soil Zones with Visual Optimal Band */}
+              {/* 5 Soil Zones (1-3 sensor asli, 4-5 dummy) with Visual Optimal Band */}
               <section className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="font-serif text-base font-bold text-[#173822] flex items-center gap-2">
@@ -757,11 +816,13 @@ export default function GreenhouseOnlineDashboard() {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
                   {[
-                    { idx: 1, lbl: config.label_1, v: latest?.soil_moisture_1, adc: latest?.soil_adc_1 },
-                    { idx: 2, lbl: config.label_2, v: latest?.soil_moisture_2, adc: latest?.soil_adc_2 },
-                    { idx: 3, lbl: config.label_3, v: latest?.soil_moisture_3, adc: latest?.soil_adc_3 },
+                    { idx: 1, lbl: config.label_1, v: latest?.soil_moisture_1, adc: latest?.soil_adc_1, dummy: false },
+                    { idx: 2, lbl: config.label_2, v: latest?.soil_moisture_2, adc: latest?.soil_adc_2, dummy: false },
+                    { idx: 3, lbl: config.label_3, v: latest?.soil_moisture_3, adc: latest?.soil_adc_3, dummy: false },
+                    { idx: 4, lbl: config.label_4, v: latest?.soil_moisture_4, adc: latest?.soil_adc_4, dummy: true },
+                    { idx: 5, lbl: config.label_5, v: latest?.soil_moisture_5, adc: latest?.soil_adc_5, dummy: true },
                   ].map((s) => {
                     const st = soilStatus(s.v);
                     const StatusIcon = st.icon;
@@ -770,9 +831,23 @@ export default function GreenhouseOnlineDashboard() {
                         key={s.idx}
                         className="rounded-2xl bg-white border border-[#DFDACE] p-4 space-y-3"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-[#173822] truncate">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="text-sm font-semibold text-[#173822] truncate"
+                            title={s.lbl}
+                          >
                             {s.lbl}
+                          </span>
+                          {s.dummy && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#ECE8DC] text-[#4E6254] shrink-0">
+                              Dummy
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-3xl font-bold text-[#173822] tabular-nums">
+                            {s.v != null ? `${s.v.toFixed(0)}%` : '--'}
                           </span>
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold shrink-0 ${st.cls}`}
@@ -782,20 +857,14 @@ export default function GreenhouseOnlineDashboard() {
                           </span>
                         </div>
 
-                        <div className="flex items-baseline justify-between">
-                          <span className="text-3xl font-bold text-[#173822] tabular-nums">
-                            {s.v != null ? `${s.v.toFixed(0)}%` : '--'}
-                          </span>
-                          <span className="text-xs text-[#4E6254] tabular-nums">
-                            ADC {s.adc ?? '--'}
-                          </span>
-                        </div>
-
                         <SoilZoneTrack
                           value={s.v}
                           dryMin={config.soil_dry_min}
                           wetMax={config.soil_wet_max}
                         />
+                        <div className="text-xs text-[#4E6254] tabular-nums">
+                          ADC {s.adc ?? '--'}
+                        </div>
                       </div>
                     );
                   })}
@@ -864,6 +933,180 @@ export default function GreenhouseOnlineDashboard() {
                 </div>
               </section>
 
+              {/* Solar Monitoring (Panel Surya / INA219) */}
+              <section className="rounded-2xl bg-white border border-[#DFDACE] p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-serif text-base font-bold text-[#173822] flex items-center gap-2">
+                      <Sun className="w-4 h-4 text-[#C48A10]" strokeWidth={2} />
+                      Solar Monitoring
+                    </h2>
+                    <p className="text-xs text-[#4E6254] mt-0.5">
+                      Pantau karakteristik keluaran panel surya.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold ${
+                        solarLive ? 'bg-[#E8F3E5] text-[#2E6F24]' : 'bg-[#ECE8DC] text-[#4E6254]'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${solarLive ? 'bg-[#3B7A20]' : 'bg-[#8C9990]'}`}
+                      />
+                      {solarLive ? 'Live' : 'Menunggu data'}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#F4F1E7] border border-[#ECE8DC] text-xs font-semibold text-[#4E6254] tabular-nums">
+                      <Clock className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      {latest?.received_at
+                        ? new Date(latest.received_at).toLocaleTimeString('id-ID', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })
+                        : '--'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  {[
+                    {
+                      key: 'v',
+                      title: 'Tegangan PV',
+                      unit: 'V',
+                      value: pvVoltage != null ? pvVoltage.toFixed(2) : '--',
+                      note: 'Tegangan keluaran panel',
+                      icon: Gauge,
+                    },
+                    {
+                      key: 'a',
+                      title: 'Arus PV',
+                      unit: 'A',
+                      value: pvCurrentA != null ? pvCurrentA.toFixed(3) : '--',
+                      note: 'Arus keluaran panel',
+                      icon: Activity,
+                    },
+                    {
+                      key: 'w',
+                      title: 'Daya PV',
+                      unit: 'W',
+                      value: pvPower != null ? pvPower.toFixed(2) : '--',
+                      note: 'V × I',
+                      icon: Zap,
+                    },
+                    {
+                      key: 'e',
+                      title: 'Energi hari ini',
+                      unit: solarToday.kwh >= 0.1 ? 'kWh' : 'Wh',
+                      value:
+                        solarToday.samples < 2
+                          ? '--'
+                          : solarToday.kwh >= 0.1
+                          ? solarToday.kwh.toFixed(2)
+                          : solarToday.wh.toFixed(2),
+                      note: `Estimasi dari ${solarToday.samples} data hari ini`,
+                      icon: BatteryCharging,
+                    },
+                  ].map((c) => {
+                    const Icon = c.icon;
+                    return (
+                      <div
+                        key={c.key}
+                        className="rounded-[14px] bg-[#F4F1E7] border border-[#ECE8DC] p-4 flex flex-col gap-2 min-w-0"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-xs font-medium text-[#4E6254] leading-tight min-w-0">{c.title}</span>
+                          <span className="w-8 h-8 rounded-[9px] bg-white border border-[#ECE8DC] flex items-center justify-center shrink-0">
+                            <Icon className="w-4 h-4 text-[#9A5B04]" strokeWidth={2} />
+                          </span>
+                        </div>
+                        <div className="flex items-baseline gap-1">
+                          <span className="text-2xl sm:text-3xl font-bold text-[#173822] tabular-nums leading-none">
+                            {c.value}
+                          </span>
+                          <span className="text-sm font-semibold text-[#4E6254]">{c.unit}</span>
+                        </div>
+                        <span className="text-[11px] text-[#4E6254] leading-snug">{c.note}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-[#173822]">Kurva keluaran panel</h3>
+                    <div className="inline-flex p-1 rounded-[10px] bg-[#F4F1E7] border border-[#ECE8DC]">
+                      {(
+                        [
+                          { id: 'power', label: 'Daya' },
+                          { id: 'voltage', label: 'Tegangan' },
+                          { id: 'current', label: 'Arus' },
+                        ] as const
+                      ).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setSolarChartTab(t.id)}
+                          className={`h-8 px-3 rounded-[7px] text-xs font-semibold transition-colors ${
+                            solarChartTab === t.id
+                              ? 'bg-[#1F4D2E] text-white'
+                              : 'text-[#4E6254] hover:text-[#173822]'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {chartData.filter((d) => d.pvVoltage != null || d.pvPower != null).length < 2 ? (
+                    <div className="h-48 flex items-center justify-center text-sm text-[#4E6254] rounded-[12px] bg-[#F4F1E7] border border-[#ECE8DC]">
+                      Menunggu minimal 2 data panel surya untuk menampilkan kurva.
+                    </div>
+                  ) : (
+                    <div className="h-56 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={chartData}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#ECE8DC" />
+                          <XAxis dataKey="time" tick={{ fontSize: 11, fill: '#4E6254' }} />
+                          <YAxis tick={{ fontSize: 11, fill: '#4E6254' }} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: '#FFFFFF',
+                              borderColor: '#DFDACE',
+                              borderRadius: '10px',
+                              fontSize: '12px',
+                            }}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey={
+                              solarChartTab === 'power'
+                                ? 'pvPower'
+                                : solarChartTab === 'voltage'
+                                ? 'pvVoltage'
+                                : 'pvCurrent'
+                            }
+                            name={
+                              solarChartTab === 'power'
+                                ? 'Daya (W)'
+                                : solarChartTab === 'voltage'
+                                ? 'Tegangan (V)'
+                                : 'Arus (A)'
+                            }
+                            stroke="#C48A10"
+                            fill="#F7E69B"
+                            fillOpacity={0.55}
+                            strokeWidth={2}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+              </section>
+
               {/* Single Clean Tabbed Trend Chart */}
               <section className="rounded-2xl bg-white border border-[#DFDACE] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -917,6 +1160,8 @@ export default function GreenhouseOnlineDashboard() {
                           <Line type="monotone" dataKey="soil1" stroke="#1F4D2E" name={config.label_1} strokeWidth={2} dot={false} />
                           <Line type="monotone" dataKey="soil2" stroke="#3B7A20" name={config.label_2} strokeWidth={2} dot={false} />
                           <Line type="monotone" dataKey="soil3" stroke="#7AA34B" name={config.label_3} strokeWidth={2} dot={false} />
+                          <Line type="monotone" dataKey="soil4" stroke="#A3B86C" name={config.label_4} strokeWidth={2} dot={false} />
+                          <Line type="monotone" dataKey="soil5" stroke="#C9B458" name={config.label_5} strokeWidth={2} dot={false} />
                         </LineChart>
                       ) : chartTab === 'air' ? (
                         <LineChart data={chartData}>
@@ -1034,20 +1279,34 @@ export default function GreenhouseOnlineDashboard() {
             <div className="space-y-5">
               {/* Soil Calibration */}
               <section className="rounded-2xl bg-white border border-[#DFDACE] p-5 space-y-4">
-                <h2 className="font-serif text-base font-bold text-[#173822]">
-                  Kalibrasi Sensor Tanah
-                </h2>
+                <div>
+                  <h2 className="font-serif text-base font-bold text-[#173822]">
+                    Kalibrasi Sensor Tanah
+                  </h2>
+                  <p className="text-xs text-[#4E6254] mt-0.5">
+                    Sensor 4 &amp; 5 masih dummy: nilainya disimpan, tapi baru dipakai setelah firmware ESP32 mendukung sensor tersebut.
+                  </p>
+                </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   {(
                     [
-                      { idx: 1, dk: 'dry_1', wk: 'wet_1', adc: latest?.soil_adc_1, lbl: draft.label_1 },
-                      { idx: 2, dk: 'dry_2', wk: 'wet_2', adc: latest?.soil_adc_2, lbl: draft.label_2 },
-                      { idx: 3, dk: 'dry_3', wk: 'wet_3', adc: latest?.soil_adc_3, lbl: draft.label_3 },
+                      { idx: 1, dk: 'dry_1', wk: 'wet_1', adc: latest?.soil_adc_1, lbl: draft.label_1, dummy: false },
+                      { idx: 2, dk: 'dry_2', wk: 'wet_2', adc: latest?.soil_adc_2, lbl: draft.label_2, dummy: false },
+                      { idx: 3, dk: 'dry_3', wk: 'wet_3', adc: latest?.soil_adc_3, lbl: draft.label_3, dummy: false },
+                      { idx: 4, dk: 'dry_4', wk: 'wet_4', adc: latest?.soil_adc_4, lbl: draft.label_4, dummy: true },
+                      { idx: 5, dk: 'dry_5', wk: 'wet_5', adc: latest?.soil_adc_5, lbl: draft.label_5, dummy: true },
                     ] as const
                   ).map((s) => (
                     <div key={s.idx} className="rounded-[12px] bg-[#F4F1E7] border border-[#ECE8DC] p-4 space-y-3">
-                      <div className="flex items-center justify-between text-sm font-semibold">
-                        <span>{s.lbl}</span>
+                      <div className="flex items-center justify-between gap-2 text-sm font-semibold">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate" title={s.lbl}>{s.lbl}</span>
+                          {s.dummy && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white border border-[#ECE8DC] text-[#4E6254] shrink-0">
+                              Dummy
+                            </span>
+                          )}
+                        </span>
                         <span className="text-xs text-[#4E6254] tabular-nums">ADC {s.adc ?? '--'}</span>
                       </div>
                       <div className="space-y-1">
@@ -1245,6 +1504,34 @@ export default function GreenhouseOnlineDashboard() {
                         value={draft.label_3}
                         onChange={(e) => {
                           setDraft({ ...draft, label_3: e.target.value });
+                          setDirty(true);
+                        }}
+                        className="h-11 w-full px-3 rounded-[10px] bg-[#F4F1E7] border border-[#DFDACE] text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1F4D2E]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="cfg-lbl4" className="text-xs font-medium text-[#4E6254]">
+                        Label Zona 4
+                      </label>
+                      <input
+                        id="cfg-lbl4"
+                        value={draft.label_4}
+                        onChange={(e) => {
+                          setDraft({ ...draft, label_4: e.target.value });
+                          setDirty(true);
+                        }}
+                        className="h-11 w-full px-3 rounded-[10px] bg-[#F4F1E7] border border-[#DFDACE] text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1F4D2E]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="cfg-lbl5" className="text-xs font-medium text-[#4E6254]">
+                        Label Zona 5
+                      </label>
+                      <input
+                        id="cfg-lbl5"
+                        value={draft.label_5}
+                        onChange={(e) => {
+                          setDraft({ ...draft, label_5: e.target.value });
                           setDirty(true);
                         }}
                         className="h-11 w-full px-3 rounded-[10px] bg-[#F4F1E7] border border-[#DFDACE] text-sm focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1F4D2E]"
