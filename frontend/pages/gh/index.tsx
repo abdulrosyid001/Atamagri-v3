@@ -580,14 +580,14 @@ export default function GreenhouseOnlineDashboard() {
           <div
             role="tablist"
             aria-label="Menu Greenhouse"
-            className="inline-flex p-1 rounded-[12px] bg-[#ECE8DC] border border-[#DFDACE]"
+            className="inline-flex max-w-full overflow-x-auto p-1 rounded-[12px] bg-[#ECE8DC] border border-[#DFDACE]"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'monitor'}
               onClick={() => setActiveTab('monitor')}
-              className={`inline-flex items-center gap-2 h-10 px-4 rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
+              className={`inline-flex items-center gap-2 h-10 px-3 sm:px-4 whitespace-nowrap rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
                 activeTab === 'monitor'
                   ? 'bg-white text-[#173822]'
                   : 'text-[#4E6254] hover:text-[#173822]'
@@ -601,7 +601,7 @@ export default function GreenhouseOnlineDashboard() {
               role="tab"
               aria-selected={activeTab === 'ai'}
               onClick={() => setActiveTab('ai')}
-              className={`inline-flex items-center gap-2 h-10 px-4 rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
+              className={`inline-flex items-center gap-2 h-10 px-3 sm:px-4 whitespace-nowrap rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
                 activeTab === 'ai'
                   ? 'bg-white text-[#173822]'
                   : 'text-[#4E6254] hover:text-[#173822]'
@@ -615,7 +615,7 @@ export default function GreenhouseOnlineDashboard() {
               role="tab"
               aria-selected={activeTab === 'config'}
               onClick={() => setActiveTab('config')}
-              className={`inline-flex items-center gap-2 h-10 px-4 rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
+              className={`inline-flex items-center gap-2 h-10 px-3 sm:px-4 whitespace-nowrap rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
                 activeTab === 'config'
                   ? 'bg-white text-[#173822]'
                   : 'text-[#4E6254] hover:text-[#173822]'
