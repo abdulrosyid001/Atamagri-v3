@@ -24,6 +24,7 @@ import {
   RotateCcw,
   Gauge,
   BatteryCharging,
+  Bot,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -37,6 +38,7 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import type { CloudGreenhouseConfig } from '../api/gh/config';
+import AiPumpPanel from '../../components/gh/AiPumpPanel';
 
 interface SensorRecord {
   id: string;
@@ -89,6 +91,8 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   label_3: 'Zona 3',
   label_4: 'Soil Sensor 4',
   label_5: 'Soil Sensor 5',
+  pump_mode: 'local',
+  pump_on: false,
   version: 1,
   updated_at: '',
 };
@@ -241,7 +245,7 @@ function solarPowerOf(r?: SensorRecord | null): number | undefined {
 }
 
 export default function GreenhouseOnlineDashboard() {
-  const [activeTab, setActiveTab] = useState<'monitor' | 'config'>('monitor');
+  const [activeTab, setActiveTab] = useState<'monitor' | 'ai' | 'config'>('monitor');
   const [chartTab, setChartTab] = useState<'soil' | 'air' | 'light'>('soil');
   const [solarChartTab, setSolarChartTab] = useState<'power' | 'voltage' | 'current'>('power');
   const [showAllHistory, setShowAllHistory] = useState(false);
@@ -591,6 +595,20 @@ export default function GreenhouseOnlineDashboard() {
             >
               <Activity className="w-4 h-4" strokeWidth={1.75} />
               Pantau
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'ai'}
+              onClick={() => setActiveTab('ai')}
+              className={`inline-flex items-center gap-2 h-10 px-4 rounded-[9px] text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1F4D2E] ${
+                activeTab === 'ai'
+                  ? 'bg-white text-[#173822]'
+                  : 'text-[#4E6254] hover:text-[#173822]'
+              }`}
+            >
+              <Bot className="w-4 h-4" strokeWidth={1.75} />
+              AI Pompa
             </button>
             <button
               type="button"
@@ -1274,6 +1292,15 @@ export default function GreenhouseOnlineDashboard() {
                 </section>
               )}
             </div>
+          ) : activeTab === 'ai' ? (
+            <AiPumpPanel
+              deviceId={deviceId}
+              config={config}
+              latest={latest}
+              isOnline={isOnline}
+              onChanged={fetchAll}
+              notify={notify}
+            />
           ) : (
             /* Settings & Calibration View */
             <div className="space-y-5">

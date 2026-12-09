@@ -131,6 +131,9 @@ struct GreenhouseConfig {
   int configVersion = 0;
   // Relay settings
   bool relayAuto = false;
+  // Kendali pompa dari web (tab AI Pompa): "local" = diatur alat, "manual" / "ai" = ikut perintah cloud
+  String pumpMode = "local";
+  bool cloudPumpOn = false;
 };
 
 GreenhouseConfig cfg;
@@ -418,6 +421,8 @@ void loadConfig() {
   cfg.cloudIntervalMs = prefs.getULong("cloudInt", 10000);
   cfg.configVersion   = prefs.getInt("cfgVer", 0);
   cfg.relayAuto       = prefs.getBool("relayAuto", false);
+  cfg.pumpMode        = prefs.getString("pumpMode", "local");
+  cfg.cloudPumpOn     = prefs.getBool("pumpOn", false);
   int fwMig           = prefs.getInt("fwMig", 0);
   prefs.end();
 
@@ -471,6 +476,8 @@ void saveConfig() {
   prefs.putULong("cloudInt", cfg.cloudIntervalMs);
   prefs.putInt("cfgVer", cfg.configVersion);
   prefs.putBool("relayAuto", cfg.relayAuto);
+  prefs.putString("pumpMode", cfg.pumpMode);
+  prefs.putBool("pumpOn", cfg.cloudPumpOn);
   prefs.end();
 }
 
@@ -810,6 +817,18 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
   if (remoteCfg.containsKey("soil_wet_max")) cfg.soilWetMax = constrain(remoteCfg["soil_wet_max"].as<int>(), 0, 100);
   if (remoteCfg.containsKey("temp_max")) cfg.tempMax = constrain(remoteCfg["temp_max"].as<int>(), 0, 80);
   if (remoteCfg.containsKey("humidity_max")) cfg.humMax = constrain(remoteCfg["humidity_max"].as<int>(), 0, 100);
+
+  // Perintah pompa dari web: mode "manual" (petani) atau "ai" (decision making AI)
+  if (remoteCfg.containsKey("pump_mode")) {
+    String pm = remoteCfg["pump_mode"].as<String>();
+    if (pm == "manual" || pm == "ai") {
+      cfg.pumpMode = pm;
+      cfg.relayAuto = false;
+      cfg.cloudPumpOn = remoteCfg["pump_on"] | false;
+      setRelayOutput(cfg.cloudPumpOn);
+      Serial.println("[PUMP] Cloud " + pm + " -> " + String(cfg.cloudPumpOn ? "ON" : "OFF"));
+    }
+  }
   cfg.configVersion = newVer;
   saveConfig();
   Serial.println("[CLOUD] Remote config v" + String(cfg.configVersion) + " diterapkan & disimpan ke Flash!");
@@ -1231,6 +1250,12 @@ void readSensors() {
     }
   }
 
+  // Pengaman mode AI: jika tanah sudah basah, matikan pompa walau perintah cloud belum datang (mis. internet putus)
+  if (cfg.pumpMode == "ai" && relayState && avg >= cfg.soilWetMax) {
+    setRelayOutput(false);
+    Serial.println("[PUMP] Pengaman AI: OFF (tanah " + String(avg, 1) + "% >= " + String(cfg.soilWetMax) + "%)");
+  }
+
   latest.uptimeSec = millis() / 1000;
   latest.adc1 = adc1; latest.adc2 = adc2; latest.adc3 = adc3;
   latest.soil1 = s1;  latest.soil2 = s2;  latest.soil3 = s3;
@@ -1592,10 +1617,12 @@ void handleApiRelay() {
   }
   if (doc.containsKey("auto")) {
     cfg.relayAuto = doc["auto"].as<bool>();
+    cfg.pumpMode = "local"; // Kendali lokal mengambil alih dari perintah web
     saveConfig();
   }
   if (doc.containsKey("on")) {
     cfg.relayAuto = false;
+    cfg.pumpMode = "local";
     setRelayOutput(doc["on"].as<bool>());
     saveConfig();
   }
@@ -2334,6 +2361,11 @@ void setup() {
   // Relay default OFF saat boot
   pinMode(RELAY_PIN, OUTPUT);
   setRelayOutput(false);
+  // Pulihkan perintah pompa terakhir dari web (mode manual/AI) setelah restart
+  if ((cfg.pumpMode == "manual" || cfg.pumpMode == "ai") && cfg.cloudPumpOn) {
+    setRelayOutput(true);
+    Serial.println("[PUMP] Memulihkan perintah cloud: ON (" + cfg.pumpMode + ")");
+  }
 
   // Inisialisasi I2C Bersama (SDA=21, SCL=22 @ 50kHz + Bus Recovery) & Sensor
   initI2CBus();

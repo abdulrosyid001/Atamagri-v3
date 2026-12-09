@@ -24,6 +24,9 @@ export interface CloudGreenhouseConfig {
   label_3: string;
   label_4: string;
   label_5: string;
+  /** 'local' = relay diatur alat sendiri; 'manual' / 'ai' = dikendalikan dari web (tab AI Pompa) */
+  pump_mode: 'local' | 'manual' | 'ai';
+  pump_on: boolean;
   version: number;
   updated_at: string;
 }
@@ -51,6 +54,8 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
     label_3: 'Soil Sensor 3 (Pin 34)',
     label_4: 'Soil Sensor 4',
     label_5: 'Soil Sensor 5',
+    pump_mode: 'local',
+    pump_on: false,
     version: 1,
     updated_at: new Date().toISOString(),
   };
@@ -118,6 +123,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         label_3: typeof b.label_3 === 'string' && b.label_3.trim() ? b.label_3.trim() : current.label_3,
         label_4: typeof b.label_4 === 'string' && b.label_4.trim() ? b.label_4.trim() : current.label_4,
         label_5: typeof b.label_5 === 'string' && b.label_5.trim() ? b.label_5.trim() : current.label_5,
+        // Mode & status pompa hanya diubah lewat /api/gh/pump dan AI, bukan dari form Pengaturan
+        pump_mode: current.pump_mode,
+        pump_on: current.pump_on,
         version: (current.version || 0) + 1,
         updated_at: new Date().toISOString(),
       };

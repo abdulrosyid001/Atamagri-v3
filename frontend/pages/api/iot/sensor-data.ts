@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
 import { ref, push, serverTimestamp, get, query, orderByChild, limitToLast } from 'firebase/database';
+import { AI_MIN_INTERVAL_MS, deviceKey, runPumpDecision } from '../../../lib/gh-pump-ai';
 
 interface SensorData {
   device_id: string;
@@ -205,6 +206,22 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
     const sensorDataRef = ref(db, 'sensor_data');
     const newDataRef = await push(sensorDataRef, sensorRecord);
 
+    // Mode AI pompa: jalankan decision making paling cepat tiap 5 menit, dipicu data yang masuk.
+    // Dibatasi 4 detik agar balasan tetap di bawah timeout HTTP firmware (8 detik).
+    try {
+      const gk = deviceKey(data.device_id);
+      const modeSnap = await get(ref(db, `greenhouse_config/${gk}/pump_mode`));
+      if (modeSnap.val() === 'ai') {
+        const lastSnap = await get(ref(db, `greenhouse_ai/${gk}/latest/created_at`));
+        const lastMs = lastSnap.exists() ? new Date(lastSnap.val()).getTime() : 0;
+        if (!lastMs || Date.now() - lastMs >= AI_MIN_INTERVAL_MS) {
+          await runPumpDecision(db, data.device_id, { timeoutMs: 4000 });
+        }
+      }
+    } catch (aiErr) {
+      console.warn('AI pump decision skipped:', aiErr);
+    }
+
     // Ambil remote config jika ada (untuk sinkronisasi kalibrasi ESP32 jarak jauh)
     let remoteConfig: any = undefined;
     try {
@@ -218,6 +235,7 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
           'version', 'send_interval_ms',
           'dry_1', 'wet_1', 'dry_2', 'wet_2', 'dry_3', 'wet_3',
           'soil_dry_min', 'soil_wet_max', 'temp_max', 'humidity_max',
+          'pump_mode', 'pump_on',
         ];
         remoteConfig = Object.fromEntries(
           deviceKeys.filter((k) => full[k] !== undefined).map((k) => [k, full[k]])

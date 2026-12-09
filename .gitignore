@@ -10,6 +10,10 @@ frontend/out/
 frontend/.env.local
 .env.local
 .env
+# Semua varian env lokal (mis. .env.production.local) & .env di subfolder
+.env*.local
+**/.env*.local
+**/.env
 
 # Firebase credentials (NEVER COMMIT)
 serviceAccountKey.json
