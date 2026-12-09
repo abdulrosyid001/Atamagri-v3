@@ -26,7 +26,7 @@ interface Props {
 }
 
 /** Analisis otomatis dari halaman jika keputusan terakhir lebih tua dari ini (mode AI) */
-const PAGE_AUTO_RUN_MS = 5 * 60 * 1000;
+const PAGE_AUTO_RUN_MS = 10 * 60 * 1000;
 
 const fmtTime = (iso?: string) => {
   if (!iso) return '--';
@@ -110,7 +110,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
     [deviceId, loadAi, notify, onChanged]
   );
 
-  // Mode AI: jalankan analisis dari halaman bila keputusan terakhir sudah > 5 menit
+  // Mode AI: jalankan analisis dari halaman bila keputusan terakhir sudah > 10 menit
   useEffect(() => {
     if (loading || mode !== 'ai' || running) return;
     const lastMs = aiLatest?.created_at ? new Date(aiLatest.created_at).getTime() : 0;
@@ -262,7 +262,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
             {mode === 'manual'
               ? 'Anda yang menyalakan/mematikan pompa. AI tetap memberi saran di bawah.'
               : mode === 'ai'
-              ? 'AI menyalakan/mematikan pompa sendiri berdasarkan data sensor, dicek tiap 5 menit.'
+              ? 'AI menyalakan/mematikan pompa sendiri berdasarkan data sensor, dicek tiap 10 menit.'
               : 'Pompa saat ini diatur oleh alat. Pilih mode di atas untuk mengendalikannya dari web.'}
           </p>
 

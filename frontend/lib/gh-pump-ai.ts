@@ -45,7 +45,7 @@ export interface PumpDecision {
 }
 
 /** Minimal jeda antar keputusan otomatis (dipicu data sensor masuk) */
-export const AI_MIN_INTERVAL_MS = 5 * 60 * 1000;
+export const AI_MIN_INTERVAL_MS = 10 * 60 * 1000;
 /** Data sensor lebih tua dari ini dianggap basi -> pompa tidak diubah */
 const STALE_DATA_MS = 5 * 60 * 1000;
 

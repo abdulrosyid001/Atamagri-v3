@@ -206,7 +206,7 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
     const sensorDataRef = ref(db, 'sensor_data');
     const newDataRef = await push(sensorDataRef, sensorRecord);
 
-    // Mode AI pompa: jalankan decision making paling cepat tiap 5 menit, dipicu data yang masuk.
+    // Mode AI pompa: jalankan decision making paling cepat tiap 10 menit, dipicu data yang masuk.
     // Dibatasi 4 detik agar balasan tetap di bawah timeout HTTP firmware (8 detik).
     try {
       const gk = deviceKey(data.device_id);
