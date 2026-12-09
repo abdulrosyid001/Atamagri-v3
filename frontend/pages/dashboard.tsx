@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import DroneControl from '../components/drone-control';
 import AIRecommendationsPanel from '../components/AIRecommendationsPanel';
 import SensorDetailModal from '../components/SensorDetailModal';
+import GreenhouseDashboard from '../components/gh/GreenhouseDashboard';
 
 interface Station {
   id: string;
@@ -498,6 +499,9 @@ export default function Dashboard() {
     }
 
     switch(active) {
+      case 'greenhouse':
+        return <GreenhouseDashboard embedded />;
+
       case 'dashboard':
         const latestData = getLatestData();
         const chartData = getChartData();
@@ -1456,6 +1460,19 @@ export default function Dashboard() {
                 <Plane className="w-5 h-5" />
                 <span className="truncate font-normal">Drone Control</span>
                 {!profileComplete && <AlertCircle className="w-4 h-4 ml-auto text-orange-500" />}
+              </button>
+
+              <button
+                className={`flex items-center gap-3 px-3 py-2 rounded-md text-base font-normal transition-all duration-150 text-left ${
+                  active === 'greenhouse' ? 'bg-white/80 text-green-900 shadow-sm' : 'hover:bg-green-100 text-green-900'
+                }`}
+                onClick={() => {
+                  setActive('greenhouse');
+                  setSidebarOpen(false);
+                }}
+              >
+                <Sprout className="w-5 h-5" />
+                <span className="truncate font-normal">Atamagri GH</span>
               </button>
 
               <div className="mt-3 mb-1">
