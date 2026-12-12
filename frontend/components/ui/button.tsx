@@ -1,5 +1,5 @@
 import * as React from "react"
-import { cva, VariantProps } from "./cva"
+import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
 export const buttonVariants = cva(
