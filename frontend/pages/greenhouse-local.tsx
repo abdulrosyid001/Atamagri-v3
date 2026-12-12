@@ -37,6 +37,11 @@ import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import type { GreenhouseConfig, LocalSensorRecord } from '../lib/local-greenhouse-store';
 
+function fmtNum(v?: number | null): string {
+  if (v == null || !Number.isFinite(v)) return '--';
+  return String(Math.round((v + Number.EPSILON) * 100) / 100);
+}
+
 const DEFAULT_CONFIG: GreenhouseConfig = {
   device_id: 'ESP32-GH-001',
   send_interval_ms: 5000,
@@ -594,8 +599,8 @@ export default function GreenhouseLocalDashboard() {
                       <LineChart data={chartData}>
                         <CartesianGrid strokeDasharray="3 3" />
                         <XAxis dataKey="time" tick={{ fontSize: 11 }} />
-                        <YAxis />
-                        <Tooltip />
+                        <YAxis tickFormatter={(v) => (typeof v === 'number' ? fmtNum(v) : v)} />
+                        <Tooltip formatter={(v: any) => (typeof v === 'number' ? fmtNum(v) : v)} />
                         <Legend />
                         <Line type="monotone" dataKey="temperature" stroke="#ef4444" name="Suhu (°C)" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="humidity" stroke="#3b82f6" name="Kelembaban (%)" strokeWidth={2} dot={false} />
@@ -614,8 +619,8 @@ export default function GreenhouseLocalDashboard() {
                       <LineChart data={chartData}>
                         <CartesianGrid strokeDasharray="3 3" />
                         <XAxis dataKey="time" tick={{ fontSize: 11 }} />
-                        <YAxis domain={[0, 100]} />
-                        <Tooltip />
+                        <YAxis domain={[0, 100]} tickFormatter={(v) => (typeof v === 'number' ? fmtNum(v) : v)} />
+                        <Tooltip formatter={(v: any) => (typeof v === 'number' ? fmtNum(v) : v)} />
                         <Legend />
                         <Line type="monotone" dataKey="soil1" stroke="#10b981" name="Soil 1 (%)" strokeWidth={2} dot={false} />
                         <Line type="monotone" dataKey="soil2" stroke="#16a34a" name="Soil 2 (%)" strokeWidth={2} dot={false} />

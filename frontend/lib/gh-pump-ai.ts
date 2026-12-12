@@ -56,18 +56,23 @@ export function deviceKey(deviceId: string): string {
   return deviceId.replace(/[.#$/[\]]/g, '_');
 }
 
+function round2(v: number): number {
+  return Math.round((v + Number.EPSILON) * 100) / 100;
+}
+
 function num(v: unknown): number | undefined {
-  return typeof v === 'number' && !isNaN(v) ? v : undefined;
+  return typeof v === 'number' && Number.isFinite(v) ? round2(v) : undefined;
 }
 
 function soilAvgOf(r: any): number | undefined {
   if (!r) return undefined;
-  if (num(r.soil_moisture) != null) return r.soil_moisture;
+  const direct = num(r.soil_moisture);
+  if (direct != null) return direct;
   const vals = [1, 2, 3, 4, 5]
     .map((i) => num(r[`soil_moisture_${i}`]))
     .filter((v): v is number => v != null);
   if (!vals.length) return undefined;
-  return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+  return round2(vals.reduce((a, b) => a + b, 0) / vals.length);
 }
 
 function recordTimeMs(r: any): number {

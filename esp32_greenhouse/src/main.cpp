@@ -3,10 +3,10 @@
 //   - 3x Soil Moisture : GPIO 32, 33, 34
 //   - DHT22            : GPIO 18
 //   - Relay            : GPIO 19
-//   - I2C (SDA=21,SCL=22): RTC DS3231, BH1750 (Lux), INA219 (V/mA/W), LCD 16x2 (0x27)
+//   - I2C (SDA=21,SCL=22): RTC DS3231, BH1750 (Lux), INA219 (V/mA/W), LCD 20x4 (0x27)
 //   - SIM7600G-H       : RX=16, TX=17, PWRKEY=5, RESET=4
 // Local AP : SSID = "Atamagri-Greenhouse" | PASS = "atamagri123" | http://atamagri.gh
-// Cloud    : https://www.atamagri.app/api/iot/sensor-data  (Dashboard: https://www.atamagri.app/gh)
+// Cloud    : https://atamagri-v3.vercel.app/api/iot/sensor-data  (Dashboard: https://atamagri-v3.vercel.app/gh)
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -47,9 +47,9 @@ const int PIN_SOIL_3 = 34;
 #define DHTPIN_ALT 4
 #define DHTTYPE DHT22
 const int RELAY_PIN = 19;
-const bool RELAY_ACTIVE_LOW = false; // Ubah ke true jika modul relay aktif saat LOW
+const bool RELAY_ACTIVE_LOW = true; // Modul relay aktif saat LOW (LOW=ON, HIGH=OFF)
 
-// --- PIN I2C BERSAMA (RTC DS3231, BH1750, INA219, LCD 16x2) ---
+// --- PIN I2C BERSAMA (RTC DS3231, BH1750, INA219, LCD 20x4) ---
 #define I2C_SDA 21
 #define I2C_SCL 22
 
@@ -68,7 +68,10 @@ int dhtFailStreak = 0;
 RTC_DS3231 rtc;
 BH1750 lightMeter;
 Adafruit_INA219 ina219;
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+const uint8_t LCD_ADDR = 0x27;
+const uint8_t LCD_COLS = 20;
+const uint8_t LCD_ROWS = 4;
+LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS);
 
 bool rtcOk = false;
 bool bh1750Ok = false;
@@ -126,7 +129,7 @@ struct GreenhouseConfig {
   String staPass = "";
   // Cloud settings
   bool cloudEnabled = true;
-  String cloudUrl = "https://www.atamagri.app/api/iot/sensor-data";
+  String cloudUrl = "https://atamagri-v3.vercel.app/api/iot/sensor-data";
   unsigned long cloudIntervalMs = 10000; // Upload ke cloud setiap 10 detik
   int configVersion = 0;
   // Relay settings
@@ -173,7 +176,7 @@ unsigned long lastSimRetryMs = 0;
 unsigned long lastSimPollMs = 0;
 
 const unsigned long READ_INTERVAL_MS = 2500;
-const unsigned long LCD_INTERVAL_MS = 3000;
+const unsigned long LCD_INTERVAL_MS = 4000;
 int lcdPage = 0;
 unsigned int lcdRefreshCount = 0;
 
@@ -246,21 +249,21 @@ void lcdWriteNibbleRaw(uint8_t upperNibble) {
   const uint8_t BL = 0x08;
   const uint8_t EN = 0x04;
   uint8_t data = (upperNibble & 0xF0) | BL;
-  Wire.beginTransmission(0x27);
+  Wire.beginTransmission(LCD_ADDR);
   Wire.write(data);
   Wire.endTransmission();
-  Wire.beginTransmission(0x27);
+  Wire.beginTransmission(LCD_ADDR);
   Wire.write(data | EN);
   Wire.endTransmission();
   delayMicroseconds(2);
-  Wire.beginTransmission(0x27);
+  Wire.beginTransmission(LCD_ADDR);
   Wire.write(data);
   Wire.endTransmission();
   delayMicroseconds(60);
 }
 
 void resyncLcd4Bit() {
-  if (!checkI2CAddress(0x27)) {
+  if (!checkI2CAddress(LCD_ADDR)) {
     lcdOk = false;
     return;
   }
@@ -274,7 +277,7 @@ void resyncLcd4Bit() {
   delayMicroseconds(200);
   lcdWriteNibbleRaw(0x20); // Masuk 4-bit mode
   delayMicroseconds(200);
-  lcd.command(0x28); // Function set: 4-bit, 2 baris, 5x8
+  lcd.command(0x28); // Function set: 4-bit, multi-baris (20x4), 5x8
   delayMicroseconds(100);
   lcd.command(0x0C); // Display ON, cursor OFF, blink OFF
   delayMicroseconds(100);
@@ -284,9 +287,9 @@ void resyncLcd4Bit() {
 }
 
 void initLcdDisplay() {
-  lcdOk = checkI2CAddress(0x27);
+  lcdOk = checkI2CAddress(LCD_ADDR);
   if (!lcdOk) {
-    Serial.println("[I2C] LCD 16x2 (0x27) tidak terdeteksi.");
+    Serial.println("[I2C] LCD 20x4 (0x27) tidak terdeteksi.");
     return;
   }
   lcd.init();
@@ -306,7 +309,7 @@ void scanI2CBus() {
       found++;
       String name = "Perangkat I2C";
       if (addr == 0x23 || addr == 0x5C) name = "BH1750 (Sensor Cahaya)";
-      else if (addr == 0x27 || addr == 0x3F) name = "LCD 16x2 I2C";
+      else if (addr == 0x27 || addr == 0x3F) name = "LCD 20x4 I2C";
       else if (addr == 0x40 || addr == 0x41 || addr == 0x44 || addr == 0x45) name = "INA219 (Arus/Tegangan)";
       else if (addr == 0x68) name = "RTC DS3231";
       else if (addr == 0x57) name = "EEPROM AT24C32 (pada modul RTC)";
@@ -417,7 +420,7 @@ void loadConfig() {
   cfg.staSsid         = prefs.getString("staSsid", "");
   cfg.staPass         = prefs.getString("staPass", "");
   cfg.cloudEnabled    = prefs.getBool("cloudEn", true);
-  cfg.cloudUrl        = prefs.getString("cloudUrl", "https://www.atamagri.app/api/iot/sensor-data");
+  cfg.cloudUrl        = prefs.getString("cloudUrl", "https://atamagri-v3.vercel.app/api/iot/sensor-data");
   cfg.cloudIntervalMs = prefs.getULong("cloudInt", 10000);
   cfg.configVersion   = prefs.getInt("cfgVer", 0);
   cfg.relayAuto       = prefs.getBool("relayAuto", false);
@@ -426,7 +429,7 @@ void loadConfig() {
   int fwMig           = prefs.getInt("fwMig", 0);
   prefs.end();
 
-  // Perbaiki otomatis kalibrasi rusak (misal dry == wet == 0 akibat simpan form kosong) & migrasi interval 10 detik
+  // Perbaiki otomatis kalibrasi rusak, migrasi interval 10 detik, & migrasi URL cloud aktif
   bool needsSave = false;
   if (abs(cfg.dry1 - cfg.wet1) < 50) { cfg.dry1 = 3200; cfg.wet1 = 1200; needsSave = true; }
   if (abs(cfg.dry2 - cfg.wet2) < 50) { cfg.dry2 = 3200; cfg.wet2 = 1200; needsSave = true; }
@@ -435,17 +438,25 @@ void loadConfig() {
   if (cfg.tempMax <= 0) { cfg.tempMax = 35; needsSave = true; }
   if (cfg.humMax <= 0)  { cfg.humMax = 85; needsSave = true; }
   if (cfg.deviceId.length() == 0) { cfg.deviceId = "ESP32-GH-001"; needsSave = true; }
-  if (cfg.cloudUrl.length() == 0) { cfg.cloudUrl = "https://www.atamagri.app/api/iot/sensor-data"; needsSave = true; }
+  if (cfg.cloudUrl.length() == 0) { cfg.cloudUrl = "https://atamagri-v3.vercel.app/api/iot/sensor-data"; needsSave = true; }
   if (fwMig < 2) {
     cfg.cloudIntervalMs = 10000; // Migrasi sekali ke interval upload 10 detik
+    needsSave = true;
+  }
+  if (fwMig < 3) {
+    if (cfg.cloudUrl == "https://www.atamagri.app/api/iot/sensor-data" ||
+        cfg.cloudUrl == "https://atamagri.app/api/iot/sensor-data") {
+      cfg.cloudUrl = "https://atamagri-v3.vercel.app/api/iot/sensor-data";
+    }
+    cfg.configVersion = 0; // Paksa sinkronisasi awal konfigurasi & status pompa dari server aktif
     needsSave = true;
   }
   if (needsSave) {
     saveConfig();
     prefs.begin("atamagri-gh", false);
-    prefs.putInt("fwMig", 2);
+    prefs.putInt("fwMig", 3);
     prefs.end();
-    Serial.println("[CFG] Kalibrasi & interval 10 detik diperbaiki otomatis di Flash.");
+    Serial.println("[CFG] Migrasi konfigurasi & endpoint cloud aktif disimpan ke Flash.");
   }
 }
 
@@ -793,10 +804,27 @@ bool initAndConnectSim7600(bool doPowerPulse) {
 }
 
 // --- REMOTE CLOUD CONFIG SYNC ---
+void updateLcdDisplay();
+
 void applyRemoteCloudConfig(JsonObject remoteCfg) {
   if (remoteCfg.isNull()) return;
   int newVer = remoteCfg["version"] | cfg.configVersion;
-  if (newVer <= cfg.configVersion) return;
+  bool prevRelay = relayState;
+
+  if (newVer == cfg.configVersion) {
+    // Tetap pastikan status relay sinkron saat mode manual dari web
+    if (cfg.pumpMode == "manual" && remoteCfg.containsKey("pump_on")) {
+      bool wantOn = remoteCfg["pump_on"].as<bool>();
+      if (relayState != wantOn) {
+        cfg.cloudPumpOn = wantOn;
+        setRelayOutput(wantOn);
+        saveConfig();
+        updateLcdDisplay();
+        Serial.println("[PUMP] Sinkronisasi ulang manual -> " + String(wantOn ? "ON" : "OFF"));
+      }
+    }
+    return;
+  }
 
   int nDry1 = remoteCfg.containsKey("dry_1") ? constrain(remoteCfg["dry_1"].as<int>(), 0, 4095) : cfg.dry1;
   int nWet1 = remoteCfg.containsKey("wet_1") ? constrain(remoteCfg["wet_1"].as<int>(), 0, 4095) : cfg.wet1;
@@ -818,7 +846,7 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
   if (remoteCfg.containsKey("temp_max")) cfg.tempMax = constrain(remoteCfg["temp_max"].as<int>(), 0, 80);
   if (remoteCfg.containsKey("humidity_max")) cfg.humMax = constrain(remoteCfg["humidity_max"].as<int>(), 0, 100);
 
-  // Perintah pompa dari web: mode "manual" (petani) atau "ai" (decision making AI)
+  // Perintah pompa dari web: mode "manual" (petani), "ai" (decision making AI), atau "local"
   if (remoteCfg.containsKey("pump_mode")) {
     String pm = remoteCfg["pump_mode"].as<String>();
     if (pm == "manual" || pm == "ai") {
@@ -827,11 +855,22 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
       cfg.cloudPumpOn = remoteCfg["pump_on"] | false;
       setRelayOutput(cfg.cloudPumpOn);
       Serial.println("[PUMP] Cloud " + pm + " -> " + String(cfg.cloudPumpOn ? "ON" : "OFF"));
+    } else if (pm == "local") {
+      cfg.pumpMode = "local";
+      Serial.println("[PUMP] Mode dikembalikan ke lokal (alat)");
     }
   }
   cfg.configVersion = newVer;
   saveConfig();
   Serial.println("[CLOUD] Remote config v" + String(cfg.configVersion) + " diterapkan & disimpan ke Flash!");
+
+  if (relayState != prevRelay) {
+    updateLcdDisplay();
+    // Percepat laporan konfirmasi status relay baru ke web (~2 detik)
+    if (cfg.cloudIntervalMs > 2000) {
+      lastCloudSendMs = millis() - (cfg.cloudIntervalMs - 2000);
+    }
+  }
 }
 
 // --- BUILD TELEMETRY JSON (Matches /api/iot/sensor-data) ---
@@ -1047,8 +1086,11 @@ bool sendToCloudViaSim(const String& body) {
       lastCloudTransport = "SIM7600 4G";
       lastCloudMsg = "Terkirim via SIM7600 (HTTP 200)";
       Serial.println("[CLOUD/SIM] OK: " + respBody);
-      StaticJsonDocument<1024> respDoc;
-      if (!deserializeJson(respDoc, respBody) && respDoc.containsKey("config")) {
+      StaticJsonDocument<1536> respDoc;
+      DeserializationError err = deserializeJson(respDoc, respBody);
+      if (err) {
+        Serial.println("[CLOUD/SIM] Gagal parse JSON respons: " + String(err.c_str()));
+      } else if (respDoc.containsKey("config")) {
         applyRemoteCloudConfig(respDoc["config"].as<JsonObject>());
       }
       return true;
@@ -1099,8 +1141,11 @@ bool sendToCloudViaWiFi(const String& body) {
     lastCloudMsg = "Terkirim via WiFi (HTTP 200)";
     Serial.println("[CLOUD/WIFI] OK: " + resp);
 
-    StaticJsonDocument<1024> respDoc;
-    if (!deserializeJson(respDoc, resp) && respDoc.containsKey("config")) {
+    StaticJsonDocument<1536> respDoc;
+    DeserializationError err = deserializeJson(respDoc, resp);
+    if (err) {
+      Serial.println("[CLOUD/WIFI] Gagal parse JSON respons: " + String(err.c_str()));
+    } else if (respDoc.containsKey("config")) {
       applyRemoteCloudConfig(respDoc["config"].as<JsonObject>());
     }
     http.end();
@@ -1293,22 +1338,54 @@ void readSensors() {
 }
 
 void lcdPrintRow(uint8_t row, const char* text) {
-  char buf[17];
+  if (row >= LCD_ROWS) return;
+  char buf[LCD_COLS + 1];
   int len = 0;
-  while (len < 16 && text[len] != '\0') {
+  while (len < LCD_COLS && text[len] != '\0') {
     char c = text[len];
     // Pastikan hanya karakter ASCII tercetak agar LCD tidak memunculkan simbol acak
     buf[len] = (c >= 32 && c <= 126) ? c : ' ';
     len++;
   }
-  while (len < 16) buf[len++] = ' ';
-  buf[16] = '\0';
+  while (len < LCD_COLS) buf[len++] = ' ';
+  buf[LCD_COLS] = '\0';
   lcd.setCursor(0, row);
   lcd.print(buf);
 }
 
+const char* getSoilStatusLabel(float avg) {
+  if (avg < cfg.soilDryMin) return "KERING";
+  if (avg >= cfg.soilWetMax) return "BASAH";
+  return "IDEAL";
+}
+
+const char* getTempStatusLabel(float t) {
+  if (t >= cfg.tempMax) return "PANAS";
+  if (t < 20.0f) return "SEJUK";
+  return "NORMAL";
+}
+
+const char* getHumStatusLabel(float h) {
+  if (h >= cfg.humMax) return "LEMBAB";
+  if (h < 40.0f) return "KERING";
+  return "NORMAL";
+}
+
+const char* getLightStatusLabel(float lux) {
+  if (lux < 50.0f) return "GELAP";
+  if (lux < 500.0f) return "REDUP";
+  if (lux < 10000.0f) return "TERANG";
+  return "TERIK";
+}
+
+const char* getPumpModeShort() {
+  if (cfg.pumpMode == "ai") return "AI";
+  if (cfg.relayAuto) return "Auto";
+  return "Man";
+}
+
 void updateLcdDisplay() {
-  if (!checkI2CAddress(0x27)) {
+  if (!checkI2CAddress(LCD_ADDR)) {
     lcdOk = false;
     return;
   }
@@ -1317,57 +1394,110 @@ void updateLcdDisplay() {
     resyncLcd4Bit();
   }
   // Re-sinkronisasi 4-bit berkala setiap ~60 detik agar kebal terhadap noise/lonjakan WiFi
-  if (lcdRefreshCount > 0 && (lcdRefreshCount % 20 == 0)) {
+  if (lcdRefreshCount > 0 && (lcdRefreshCount % 15 == 0)) {
     resyncLcd4Bit();
   }
   lcdRefreshCount++;
 
   char line0[24];
   char line1[24];
+  char line2[24];
+  char line3[24];
+
+  char clockStr[8] = "";
+  if (rtcOk) {
+    DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
+    snprintf(clockStr, sizeof(clockStr), "%02d:%02d", now.hour(), now.minute());
+  }
 
   if (lcdPage == 0) {
-    snprintf(line0, sizeof(line0), "T:%d,%d,%d%%", latest.soil1, latest.soil2, latest.soil3);
-    if (latest.dhtValid) {
-      snprintf(line1, sizeof(line1), "S:%.1fC H:%.0f%%", latest.tempC, latest.humPct);
-    } else {
-      snprintf(line1, sizeof(line1), "DHT22: Menunggu");
-    }
-  } else if (lcdPage == 1) {
+    // Halaman 1: Kondisi Tanah & Pompa Air
     if (rtcOk) {
-      DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
-      snprintf(line0, sizeof(line0), "WIB %02d:%02d:%02d", now.hour(), now.minute(), now.second());
+      snprintf(line0, sizeof(line0), "TANAH & POMPA  %s", clockStr);
     } else {
-      snprintf(line0, sizeof(line0), "Up: %lus", latest.uptimeSec);
+      snprintf(line0, sizeof(line0), "TANAH & POMPA  [1/3]");
+    }
+    snprintf(line1, sizeof(line1), "Tanah : %.0f%% (%s)",
+             latest.soilAvg, getSoilStatusLabel(latest.soilAvg));
+    if (latest.soil1 < 100 && latest.soil2 < 100 && latest.soil3 < 100) {
+      snprintf(line2, sizeof(line2), "1:%2d%%  2:%2d%%  3:%2d%%",
+               latest.soil1, latest.soil2, latest.soil3);
+    } else {
+      snprintf(line2, sizeof(line2), "1:%d%% 2:%d%% 3:%d%%",
+               latest.soil1, latest.soil2, latest.soil3);
+    }
+    snprintf(line3, sizeof(line3), "Pompa : %-5s (%s)",
+             relayState ? "NYALA" : "MATI", getPumpModeShort());
+  } else if (lcdPage == 1) {
+    // Halaman 2: Suhu, Kelembaban Udara & Cahaya
+    if (rtcOk) {
+      snprintf(line0, sizeof(line0), "CUACA & CAHAYA %s", clockStr);
+    } else {
+      snprintf(line0, sizeof(line0), "CUACA & CAHAYA [2/3]");
+    }
+    if (latest.dhtValid) {
+      char tempBuf[8];
+      char humBuf[8];
+      snprintf(tempBuf, sizeof(tempBuf), "%.1fC", latest.tempC);
+      snprintf(humBuf, sizeof(humBuf), "%.0f%%", latest.humPct);
+      snprintf(line1, sizeof(line1), "Suhu  : %-5s %s", tempBuf, getTempStatusLabel(latest.tempC));
+      snprintf(line2, sizeof(line2), "Udara : %-5s %s", humBuf, getHumStatusLabel(latest.humPct));
+    } else {
+      snprintf(line1, sizeof(line1), "Suhu  : Belum Siap");
+      snprintf(line2, sizeof(line2), "Udara : Belum Siap");
     }
     if (latest.luxValid) {
-      snprintf(line1, sizeof(line1), "Lux: %.0f lx", latest.lux);
+      if (latest.lux < 1000.0f) {
+        snprintf(line3, sizeof(line3), "Cahaya: %-6s %3.0flx",
+                 getLightStatusLabel(latest.lux), latest.lux);
+      } else {
+        snprintf(line3, sizeof(line3), "Cahaya: %-6s %4.1fk",
+                 getLightStatusLabel(latest.lux), latest.lux / 1000.0f);
+      }
     } else {
-      snprintf(line1, sizeof(line1), "Lux: --");
-    }
-  } else if (lcdPage == 2) {
-    if (latest.inaValid) {
-      snprintf(line0, sizeof(line0), "Teg: %.2f V", latest.busVoltageV);
-      snprintf(line1, sizeof(line1), "Arus: %.1f mA", latest.currentMa);
-    } else {
-      snprintf(line0, sizeof(line0), "Tanah Avg: %.0f%%", latest.soilAvg);
-      snprintf(line1, sizeof(line1), "ADC:%d/%d/%d", latest.adc1, latest.adc2, latest.adc3);
+      snprintf(line3, sizeof(line3), "Cahaya: Belum Siap");
     }
   } else {
-    if (simGprsConnected) {
-      snprintf(line0, sizeof(line0), "4G OK CSQ:%d", simSignalCsq);
-    } else if (WiFi.status() == WL_CONNECTED) {
-      snprintf(line0, sizeof(line0), "WiFi OK");
+    // Halaman 3: Status Sinyal, Pengiriman Data & Daya Alat
+    if (rtcOk) {
+      snprintf(line0, sizeof(line0), "STATUS ALAT    %s", clockStr);
     } else {
-      snprintf(line0, sizeof(line0), "Net: Offline");
+      snprintf(line0, sizeof(line0), "STATUS ALAT    [3/3]");
     }
-    snprintf(line1, sizeof(line1), "Rly:%s C:%s",
-             relayState ? "ON " : "OFF",
-             lastCloudHttpCode == 200 ? "OK" : String(lastCloudHttpCode).c_str());
+    if (simGprsConnected) {
+      const char* sigLabel = "Aktif";
+      if (simSignalCsq >= 20 && simSignalCsq <= 31) sigLabel = "KUAT";
+      else if (simSignalCsq >= 10 && simSignalCsq < 20) sigLabel = "SEDANG";
+      else if (simSignalCsq >= 1 && simSignalCsq < 10) sigLabel = "LEMAH";
+      snprintf(line1, sizeof(line1), "Sinyal: 4G %s", sigLabel);
+    } else if (WiFi.status() == WL_CONNECTED) {
+      snprintf(line1, sizeof(line1), "Sinyal: WiFi Aktif");
+    } else {
+      snprintf(line1, sizeof(line1), "Sinyal: Tidak Ada");
+    }
+    if (!cfg.cloudEnabled) {
+      snprintf(line2, sizeof(line2), "Server: Mode Lokal");
+    } else if (lastCloudHttpCode == 200) {
+      snprintf(line2, sizeof(line2), "Server: Terkirim OK");
+    } else if (lastCloudHttpCode == 0) {
+      snprintf(line2, sizeof(line2), "Server: Menunggu...");
+    } else if (lastCloudHttpCode < 0) {
+      snprintf(line2, sizeof(line2), "Server: Gagal Kirim");
+    } else {
+      snprintf(line2, sizeof(line2), "Server: Gagal (%d)", lastCloudHttpCode);
+    }
+    if (latest.inaValid) {
+      snprintf(line3, sizeof(line3), "Daya  : %.1fV  %.1fW", latest.busVoltageV, latest.powerW);
+    } else {
+      snprintf(line3, sizeof(line3), "WiFi  : atamagri.gh");
+    }
   }
 
   lcdPrintRow(0, line0);
   lcdPrintRow(1, line1);
-  lcdPage = (lcdPage + 1) % 4;
+  lcdPrintRow(2, line2);
+  lcdPrintRow(3, line3);
+  lcdPage = (lcdPage + 1) % 3;
 }
 
 // --- LOCAL REST API ---
@@ -1619,12 +1749,14 @@ void handleApiRelay() {
     cfg.relayAuto = doc["auto"].as<bool>();
     cfg.pumpMode = "local"; // Kendali lokal mengambil alih dari perintah web
     saveConfig();
+    updateLcdDisplay();
   }
   if (doc.containsKey("on")) {
     cfg.relayAuto = false;
     cfg.pumpMode = "local";
     setRelayOutput(doc["on"].as<bool>());
     saveConfig();
+    updateLcdDisplay();
   }
   StaticJsonDocument<256> resp;
   resp["success"] = true;
@@ -2051,6 +2183,11 @@ function toast(ok, msg){
   setTimeout(()=>el.className='toast', 4000);
 }
 
+function fmt2(v){
+  const n = Number(v);
+  return isFinite(n) ? String(Math.round((n + Number.EPSILON) * 100) / 100) : '--';
+}
+
 function grab(id, k){ document.getElementById(id).value = liveAdc[k]; }
 
 function soilBadge(v, min, max){
@@ -2177,12 +2314,12 @@ async function poll(){
     st.className = 'badge ' + (j.sta_connected ? 'b-ok' : 'b-muted');
     document.getElementById('cloudStatus').textContent = j.cloud_msg || '-';
 
-    document.getElementById('valTemp').textContent = d.dht_valid ? d.temperature_C.toFixed(1)+'°C' : '--';
-    document.getElementById('valHum').textContent = d.dht_valid ? d.humidity_.toFixed(0)+'%' : '--';
-    document.getElementById('valLux').textContent = d.lux_valid ? d.light_lux.toFixed(0)+' lx' : '--';
-    document.getElementById('valVolt').textContent = d.ina_valid ? d.sol_voltage_V.toFixed(2)+' V' : '-- V';
-    document.getElementById('valCurr').textContent = d.ina_valid ? d.sol_current_mA.toFixed(0)+' mA' : '-- mA';
-    document.getElementById('valPwr').textContent = d.ina_valid ? d.sol_power_W.toFixed(2)+' W' : '-- W';
+    document.getElementById('valTemp').textContent = d.dht_valid ? fmt2(d.temperature_C)+'°C' : '--';
+    document.getElementById('valHum').textContent = d.dht_valid ? fmt2(d.humidity_)+'%' : '--';
+    document.getElementById('valLux').textContent = d.lux_valid ? fmt2(d.light_lux)+' lx' : '--';
+    document.getElementById('valVolt').textContent = d.ina_valid ? fmt2(d.sol_voltage_V)+' V' : '-- V';
+    document.getElementById('valCurr').textContent = d.ina_valid ? fmt2(d.sol_current_mA)+' mA' : '-- mA';
+    document.getElementById('valPwr').textContent = d.ina_valid ? fmt2(d.sol_power_W)+' W' : '-- W';
 
     const rb = document.getElementById('rlyBadge');
     rb.textContent = d.relay_on ? 'ON' : 'OFF';
@@ -2197,7 +2334,7 @@ async function poll(){
     const arc = document.getElementById('gArc');
     arc.setAttribute('stroke-dasharray', `${(avg/100*245).toFixed(1)} 327`);
     arc.setAttribute('stroke', avg < c.soil_dry_min ? '#F97066' : avg > c.soil_wet_max ? '#60A5FA' : '#A3E635');
-    document.getElementById('vAvg').textContent = avg.toFixed(0) + '%';
+    document.getElementById('vAvg').textContent = fmt2(avg) + '%';
 
     const ov = document.getElementById('ovBadge');
     if(avg < c.soil_dry_min){ ov.textContent='Perlu Siram'; ov.className='badge b-dry'; }
@@ -2214,7 +2351,7 @@ async function poll(){
      [3,d.soil_moisture_3,d.soil_adc_3,c.label_3]].forEach(([i,v,adc,lbl])=>{
       const [txt,cls,col] = soilBadge(v, c.soil_dry_min, c.soil_wet_max);
       document.getElementById('lbl'+i).textContent = lbl;
-      document.getElementById('vS'+i).textContent = v + '%';
+      document.getElementById('vS'+i).textContent = fmt2(v) + '%';
       document.getElementById('adc'+i).textContent = adc;
       const b = document.getElementById('bS'+i); b.textContent=txt; b.className='badge '+cls;
       const bar = document.getElementById('bar'+i); bar.style.width=v+'%'; bar.style.background=col;
@@ -2358,7 +2495,8 @@ void setup() {
   pinMode(PIN_SOIL_2, INPUT);
   pinMode(PIN_SOIL_3, INPUT);
 
-  // Relay default OFF saat boot
+  // Relay default OFF saat boot (tulis level non-aktif sebelum OUTPUT agar active-low tidak berkedip ON)
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
   pinMode(RELAY_PIN, OUTPUT);
   setRelayOutput(false);
   // Pulihkan perintah pompa terakhir dari web (mode manual/AI) setelah restart
@@ -2402,8 +2540,10 @@ void setup() {
 
   initLcdDisplay();
   if (lcdOk) {
-    lcdPrintRow(0, "Atamagri GH 4G");
-    lcdPrintRow(1, "Inisialisasi...");
+    lcdPrintRow(0, "== ATAMAGRI SMART ==");
+    lcdPrintRow(1, "  Greenhouse System");
+    lcdPrintRow(2, "Menyiapkan sensor...");
+    lcdPrintRow(3, "WiFi: atamagri.gh");
   }
 
   // Mode WiFi Hybrid: Local AP (http://atamagri.gh) + STA opsional
@@ -2505,7 +2645,7 @@ void loop() {
     readSensors();
   }
 
-  // 2. Rotasi halaman LCD setiap 3 detik (termasuk auto-detect jika LCD sempat dilepas)
+  // 2. Rotasi halaman LCD setiap 4 detik (termasuk auto-detect jika LCD sempat dilepas)
   if (now - lastLcdMs >= LCD_INTERVAL_MS) {
     lastLcdMs = now;
     updateLcdDisplay();

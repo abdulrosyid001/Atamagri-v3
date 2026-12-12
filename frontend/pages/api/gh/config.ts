@@ -68,6 +68,7 @@ function clamp(val: unknown, min: number, max: number, fallback: number): number
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  res.setHeader('Cache-Control', 'no-store');
   if (!db) {
     return res.status(503).json({
       success: false,

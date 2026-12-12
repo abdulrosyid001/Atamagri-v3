@@ -58,6 +58,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 }
 
 async function handleGetRequest(req: NextApiRequest, res: NextApiResponse) {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const { device_id, limit = '50' } = req.query;
     const limitNum = parseInt(limit as string) || 50;

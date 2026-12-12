@@ -28,6 +28,11 @@ interface Props {
 /** Analisis otomatis dari halaman jika keputusan terakhir lebih tua dari ini (mode AI) */
 const PAGE_AUTO_RUN_MS = 10 * 60 * 1000;
 
+const fmtNum = (v?: number | null) => {
+  if (v == null || !Number.isFinite(v)) return '--';
+  return String(Math.round((v + Number.EPSILON) * 100) / 100);
+};
+
 const fmtTime = (iso?: string) => {
   if (!iso) return '--';
   const d = new Date(iso);
@@ -235,35 +240,33 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
         </div>
 
         <div className="border-t border-gray-100 px-5 sm:px-6 py-4 space-y-3">
-          {mode === 'manual' ? (
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                disabled={busy || commandOn}
-                onClick={() => sendPump({ on: true }, 'Perintah: nyalakan pompa')}
-                className="inline-flex items-center justify-center gap-2 h-11 rounded-xl bg-green-600 text-white text-sm font-semibold hover:bg-green-700 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600"
-              >
-                <Power className="w-4 h-4" strokeWidth={2} />
-                Nyalakan
-              </button>
-              <button
-                type="button"
-                disabled={busy || !commandOn}
-                onClick={() => sendPump({ on: false }, 'Perintah: matikan pompa')}
-                className="inline-flex items-center justify-center gap-2 h-11 rounded-xl border border-gray-200 text-gray-800 text-sm font-semibold hover:bg-gray-50 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600"
-              >
-                <PowerOff className="w-4 h-4" strokeWidth={2} />
-                Matikan
-              </button>
-            </div>
-          ) : null}
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              disabled={busy || (mode === 'manual' && commandOn && synced && relayOn === true)}
+              onClick={() => sendPump({ mode: 'manual', on: true }, 'Perintah: nyalakan pompa')}
+              className="inline-flex items-center justify-center gap-2 h-11 rounded-xl bg-green-600 text-white text-sm font-semibold hover:bg-green-700 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600"
+            >
+              <Power className="w-4 h-4" strokeWidth={2} />
+              Nyalakan
+            </button>
+            <button
+              type="button"
+              disabled={busy || (mode === 'manual' && !commandOn && synced && relayOn === false)}
+              onClick={() => sendPump({ mode: 'manual', on: false }, 'Perintah: matikan pompa')}
+              className="inline-flex items-center justify-center gap-2 h-11 rounded-xl border border-gray-200 text-red-600 text-sm font-semibold hover:bg-red-50 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600"
+            >
+              <PowerOff className="w-4 h-4" strokeWidth={2} />
+              Matikan
+            </button>
+          </div>
 
           <p className={`text-sm ${muted}`}>
             {mode === 'manual'
               ? 'Anda yang menyalakan/mematikan pompa. AI tetap memberi saran di bawah.'
               : mode === 'ai'
-              ? 'AI menyalakan/mematikan pompa sendiri berdasarkan data sensor, dicek tiap 10 menit.'
-              : 'Pompa saat ini diatur oleh alat. Pilih mode di atas untuk mengendalikannya dari web.'}
+              ? 'AI menyalakan/mematikan pompa sendiri tiap 10 menit. Klik Nyalakan/Matikan untuk ambil alih ke Manual.'
+              : 'Pompa saat ini diatur alat. Klik Nyalakan/Matikan atau pilih mode di atas untuk mengendalikannya dari web.'}
           </p>
 
           {mode !== 'local' && (
@@ -336,10 +339,10 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
 
               <dl className="grid grid-cols-4 pt-2">
                 {[
-                  { k: 'Tanah', v: aiLatest.inputs?.soil_avg != null ? `${aiLatest.inputs.soil_avg}%` : '--' },
-                  { k: 'Suhu', v: aiLatest.inputs?.temperature_C != null ? `${aiLatest.inputs.temperature_C.toFixed(1)}°` : '--' },
-                  { k: 'Lembab', v: aiLatest.inputs?.humidity_ != null ? `${aiLatest.inputs.humidity_.toFixed(0)}%` : '--' },
-                  { k: 'Cahaya', v: aiLatest.inputs?.light_lux != null ? `${aiLatest.inputs.light_lux.toFixed(0)} lx` : '--' },
+                  { k: 'Tanah', v: aiLatest.inputs?.soil_avg != null ? `${fmtNum(aiLatest.inputs.soil_avg)}%` : '--' },
+                  { k: 'Suhu', v: aiLatest.inputs?.temperature_C != null ? `${fmtNum(aiLatest.inputs.temperature_C)}°` : '--' },
+                  { k: 'Lembab', v: aiLatest.inputs?.humidity_ != null ? `${fmtNum(aiLatest.inputs.humidity_)}%` : '--' },
+                  { k: 'Cahaya', v: aiLatest.inputs?.light_lux != null ? `${fmtNum(aiLatest.inputs.light_lux)} lx` : '--' },
                 ].map((x, i) => (
                   <div key={x.k} className={`text-center ${i > 0 ? 'border-l border-gray-100' : ''}`}>
                     <dt className={`text-xs ${muted}`}>{x.k}</dt>
@@ -409,7 +412,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                     <p className={`text-xs ${muted} mt-0.5`}>
                       {d.mode === 'ai' ? 'Mode AI' : d.mode === 'manual' ? 'Mode manual' : 'Diatur alat'} ·{' '}
                       {sourceLabel(d)}
-                      {d.inputs?.soil_avg != null ? ` · tanah ${d.inputs.soil_avg}%` : ''}
+                      {d.inputs?.soil_avg != null ? ` · tanah ${fmtNum(d.inputs.soil_avg)}%` : ''}
                     </p>
                   </div>
                 </li>
