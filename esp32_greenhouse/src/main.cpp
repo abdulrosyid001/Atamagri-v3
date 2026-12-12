@@ -298,6 +298,8 @@ void lcdWriteNibbleRaw(uint8_t upperNibble) {
 }
 
 void resyncLcd4Bit() {
+  Wire.setClock(50000);
+  Wire.setTimeOut(50);
   if (!checkI2CAddress(LCD_ADDR)) {
     lcdOk = false;
     return;
@@ -316,8 +318,10 @@ void resyncLcd4Bit() {
   delayMicroseconds(100);
   lcd.command(0x0C); // Display ON, cursor OFF, blink OFF
   delayMicroseconds(100);
-  lcd.command(0x06); // Entry mode: kiri ke kanan
+  lcd.command(0x06); // Entry mode: kiri ke kanan, tanpa autoscroll/shift (S=0)
   delayMicroseconds(100);
+  lcd.command(0x02); // Return Home: WAJIB mereset Display Shift kembali ke 0 (mencegah teks tergeser/terpotong antar baris)
+  delay(3);
   lcd.backlight();
 }
 
@@ -1701,7 +1705,9 @@ void lcdPrintRow(uint8_t row, const char* text) {
   while (len < LCD_COLS) buf[len++] = ' ';
   buf[LCD_COLS] = '\0';
   lcd.setCursor(0, row);
+  delayMicroseconds(80);
   lcd.print(buf);
+  delayMicroseconds(80);
 }
 
 const char* getSoilStatusLabel(float avg) {
@@ -1736,6 +1742,7 @@ const char* getPumpModeShort() {
 }
 
 void updateLcdDisplay() {
+  Wire.setClock(50000);
   if (!checkI2CAddress(LCD_ADDR)) {
     lcdOk = false;
     return;
@@ -1748,6 +1755,11 @@ void updateLcdDisplay() {
   if (lcdRefreshCount > 0 && (lcdRefreshCount % 15 == 0)) {
     resyncLcd4Bit();
   }
+  // Pastikan Display Shift HD44780 selalu 0 di tiap refresh (tanpa flicker seperti clear())
+  lcd.command(0x06);
+  delayMicroseconds(80);
+  lcd.command(0x02);
+  delay(2);
   lcdRefreshCount++;
 
   char line0[24];
@@ -3020,10 +3032,11 @@ void setup() {
   Serial.println("Pins: Soil=32,33,34 | DHT22=18/4 | Relay=19 | I2C=21,22 (50kHz) | SIM=RX16,TX17,PWR5");
   Serial.println("-------------------------------------------------");
 
-  // Re-sinkronisasi LCD setelah WiFi AP/STA & SIM aktif (mencegah random char akibat lonjakan arus WiFi saat boot)
+  // Re-sinkronisasi LCD setelah WiFi AP/STA & SIM aktif (mencegah random char / shift akibat lonjakan arus saat boot)
   if (lcdOk) {
-    Wire.setClock(50000);
     resyncLcd4Bit();
+    lcd.clear();
+    delay(3);
   }
 
   readSensors();
