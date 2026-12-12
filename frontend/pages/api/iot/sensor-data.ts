@@ -239,7 +239,7 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
         // Label & sensor 4-5 tidak dikirim agar balasan tetap muat di buffer JSON 1024 byte firmware.
         const full = cfgSnap.val() || {};
         const deviceKeys = [
-          'version', 'send_interval_ms',
+          'version', 'send_interval_ms', 'fetch_now_seq',
           'dry_1', 'wet_1', 'dry_2', 'wet_2', 'dry_3', 'wet_3',
           'soil_dry_min', 'soil_wet_max', 'temp_max', 'humidity_max',
           'pump_mode', 'pump_on',

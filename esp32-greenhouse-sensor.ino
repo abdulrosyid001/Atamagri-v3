@@ -200,9 +200,15 @@ int historyHead = 0;
 unsigned long lastReadMs = 0;
 unsigned long lastLcdMs = 0;
 unsigned long lastCloudSendMs = 0;
+unsigned long lastCmdPollMs = 0;
 unsigned long lastStaRetryMs = 0;
 unsigned long lastSimRetryMs = 0;
 unsigned long lastSimPollMs = 0;
+
+unsigned long lastFetchNowSeq = 0;
+bool fetchSeqInitialized = false;
+const unsigned long CMD_POLL_WIFI_MS = 4000;
+const unsigned long CMD_POLL_SIM_MS = 12000;
 
 const unsigned long READ_INTERVAL_MS = 2500;
 const unsigned long LCD_INTERVAL_MS = 4000;
@@ -935,9 +941,17 @@ bool initAndConnectSim7600(bool doPowerPulse) {
 
 // --- REMOTE CLOUD CONFIG SYNC ---
 void updateLcdDisplay();
+void readSensors();
 
 void applyRemoteCloudConfig(JsonObject remoteCfg) {
   if (remoteCfg.isNull()) return;
+  if (remoteCfg.containsKey("fetch_now_seq")) {
+    unsigned long seq = remoteCfg["fetch_now_seq"].as<unsigned long>();
+    if (!fetchSeqInitialized || seq > lastFetchNowSeq) {
+      lastFetchNowSeq = seq;
+      fetchSeqInitialized = true;
+    }
+  }
   int newVer = remoteCfg["version"] | cfg.configVersion;
   bool prevRelay = relayState;
 
@@ -969,7 +983,7 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
   if (abs(nDry3 - nWet3) >= 50) { cfg.dry3 = nDry3; cfg.wet3 = nWet3; }
   if (remoteCfg.containsKey("send_interval_ms")) {
     unsigned long iv = remoteCfg["send_interval_ms"].as<unsigned long>();
-    if (iv >= 5000 && iv <= 300000) cfg.cloudIntervalMs = iv;
+    if (iv >= 5000UL && iv <= 3600000UL) cfg.cloudIntervalMs = iv;
   }
   if (remoteCfg.containsKey("soil_dry_min")) cfg.soilDryMin = constrain(remoteCfg["soil_dry_min"].as<int>(), 0, 100);
   if (remoteCfg.containsKey("soil_wet_max")) cfg.soilWetMax = constrain(remoteCfg["soil_wet_max"].as<int>(), 0, 100);
@@ -1333,6 +1347,145 @@ bool sendToCloud() {
   lastCloudHttpCode = -1;
   lastCloudMsg = "Offline (WiFi & SIM7600 belum terhubung)";
   return false;
+}
+
+String buildCommandPollUrl() {
+  String base = cfg.cloudUrl;
+  int idx = base.indexOf("/api/iot/sensor-data");
+  if (idx >= 0) {
+    base = base.substring(0, idx);
+  } else {
+    int schemeEnd = base.indexOf("://");
+    int pathStart = (schemeEnd >= 0) ? base.indexOf('/', schemeEnd + 3) : -1;
+    if (pathStart >= 0) base = base.substring(0, pathStart);
+  }
+  return base + "/api/gh/fetch-now?device_id=" + cfg.deviceId;
+}
+
+bool fetchCommandJsonViaSim(const String& url, String& outBody) {
+  if (!simModemReady || !modem.isGprsConnected()) return false;
+  ParsedUrl u = parseHttpUrl(url);
+  if (!u.valid) return false;
+
+  sslClient.stop();
+  sslClient.setInsecure();
+  sslClient.setBufferSizes(2048, 512);
+  sslClient.setClient(&gsmClient, u.isHttps);
+  if (!sslClient.connect(u.host.c_str(), u.port)) {
+    sslClient.stop();
+    return false;
+  }
+
+  String req;
+  req.reserve(256);
+  req += "GET " + u.path + " HTTP/1.1\r\n";
+  req += "Host: " + u.host + "\r\n";
+  req += "User-Agent: Atamagri-ESP32-SIM7600/1.0\r\n";
+  req += "Accept: application/json\r\n";
+  req += "Accept-Encoding: identity\r\n";
+  req += "Connection: close\r\n\r\n";
+  sslClient.print(req);
+
+  unsigned long startMs = millis();
+  String rawResp;
+  rawResp.reserve(512);
+  while (millis() - startMs < 5000) {
+    while (sslClient.available()) {
+      char c = sslClient.read();
+      if (rawResp.length() < 2048) rawResp += c;
+      startMs = millis();
+    }
+    if (!sslClient.connected() && !sslClient.available()) break;
+    delay(10);
+  }
+  sslClient.stop();
+
+  int statusEnd = rawResp.indexOf("\r\n");
+  if (statusEnd < 0) return false;
+  String statusLine = rawResp.substring(0, statusEnd);
+  int sp1 = statusLine.indexOf(' ');
+  int httpCode = (sp1 > 0) ? statusLine.substring(sp1 + 1).toInt() : -1;
+  if (httpCode != 200) return false;
+
+  int hdrEnd = rawResp.indexOf("\r\n\r\n");
+  if (hdrEnd < 0) return false;
+  String headers = rawResp.substring(statusEnd + 2, hdrEnd);
+  String body = rawResp.substring(hdrEnd + 4);
+  String lowerHdr = headers;
+  lowerHdr.toLowerCase();
+  if (lowerHdr.indexOf("transfer-encoding: chunked") >= 0) {
+    body = decodeChunkedBody(body);
+  }
+  body.trim();
+  outBody = body;
+  return outBody.length() > 0;
+}
+
+// Polling ringan perintah dari website ("Ambil Data Sekarang" / perubahan config saat interval lama)
+void pollCloudCommand() {
+  if (!cfg.cloudEnabled || cfg.cloudUrl.length() == 0) return;
+
+  bool wifiReady = (WiFi.status() == WL_CONNECTED) && (cfg.netMode != "sim");
+  bool simReady = simModemReady && simGprsConnected && (cfg.netMode != "wifi");
+  String cmdUrl = buildCommandPollUrl();
+  String body = "";
+
+  if (wifiReady) {
+    HTTPClient http;
+    WiFiClientSecure secureClient;
+    if (cmdUrl.startsWith("https://")) {
+      secureClient.setInsecure();
+      http.begin(secureClient, cmdUrl);
+    } else {
+      http.begin(cmdUrl);
+    }
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    http.setTimeout(3000);
+    int code = http.GET();
+    if (code == 200) {
+      body = http.getString();
+    }
+    http.end();
+  } else if (simReady && cfg.cloudIntervalMs > 15000UL) {
+    fetchCommandJsonViaSim(cmdUrl, body);
+  } else {
+    return;
+  }
+
+  if (body.length() == 0) return;
+
+  StaticJsonDocument<384> doc;
+  if (deserializeJson(doc, body)) return;
+  if (!doc["success"].as<bool>()) return;
+
+  bool needImmediateUpload = false;
+
+  if (doc.containsKey("fetch_now_seq")) {
+    unsigned long seq = doc["fetch_now_seq"].as<unsigned long>();
+    if (!fetchSeqInitialized) {
+      lastFetchNowSeq = seq;
+      fetchSeqInitialized = true;
+    } else if (seq > lastFetchNowSeq) {
+      lastFetchNowSeq = seq;
+      needImmediateUpload = true;
+      Serial.println("[CMD] Perintah 'Ambil Data Sekarang' diterima (seq=" + String(seq) + ")");
+    }
+  }
+
+  if (doc.containsKey("version")) {
+    int remoteVer = doc["version"].as<int>();
+    if (remoteVer != cfg.configVersion) {
+      needImmediateUpload = true;
+      Serial.println("[CMD] Konfigurasi baru terdeteksi (v" + String(remoteVer) + "), sinkronisasi segera...");
+    }
+  }
+
+  if (needImmediateUpload) {
+    readSensors();
+    updateLcdDisplay();
+    lastCloudSendMs = millis();
+    sendToCloud();
+  }
 }
 
 // --- SENSOR READING & RELAY CONTROL ---
@@ -1929,9 +2082,12 @@ void handleApiPostConfig() {
     String u = doc["cloud_url"].as<String>();
     if (u.length() > 0) cfg.cloudUrl = u;
   }
-  if (doc.containsKey("cloud_interval_ms")) {
+  if (doc.containsKey("cloud_interval_sec")) {
+    unsigned long ivSec = doc["cloud_interval_sec"].as<unsigned long>();
+    cfg.cloudIntervalMs = constrain(ivSec, 5UL, 3600UL) * 1000UL;
+  } else if (doc.containsKey("cloud_interval_ms")) {
     unsigned long iv = doc["cloud_interval_ms"].as<unsigned long>();
-    cfg.cloudIntervalMs = constrain(iv, 5000UL, 300000UL);
+    cfg.cloudIntervalMs = constrain(iv, 5000UL, 3600000UL);
   }
 
   saveConfig();
@@ -1989,12 +2145,29 @@ void handleApiResetConfig() {
 
 void handleApiCloudTest() {
   sendCorsHeaders();
+  readSensors();
+  updateLcdDisplay();
+  lastCloudSendMs = millis();
   bool ok = sendToCloud();
   StaticJsonDocument<256> resp;
   resp["success"] = ok;
   resp["http_code"] = lastCloudHttpCode;
   resp["message"] = lastCloudMsg;
   resp["transport"] = lastCloudTransport;
+  String out;
+  serializeJson(resp, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiFetchNow() {
+  sendCorsHeaders();
+  readSensors();
+  updateLcdDisplay();
+  lastReadMs = millis();
+  StaticJsonDocument<256> resp;
+  resp["success"] = true;
+  resp["uptime_s"] = latest.uptimeSec;
+  resp["message"] = "Data sensor terbaru berhasil dibaca";
   String out;
   serializeJson(resp, out);
   server.send(200, "application/json", out);
@@ -2130,6 +2303,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     </div>
     <div class="row">
       <span class="status-pill"><span id="connStatus">Lokal Aktif</span></span>
+      <button class="btn sm" id="btnFetchNow" onclick="fetchNowLocal()">Ambil Data Sekarang</button>
       <button class="btn sm pri" onclick="testCloud()">Kirim Cloud</button>
     </div>
   </div>
@@ -2304,7 +2478,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         </div>
         <div class="field"><label for="cStaPass">Password WiFi (terlihat)</label><input id="cStaPass" type="text" autocomplete="off" placeholder="Kosongkan jika tanpa password"></div>
         <div class="field"><label for="cCloudUrl">Cloud URL</label><input id="cCloudUrl"></div>
-        <div class="field"><label for="cCloudInt">Interval Kirim (ms)</label><input id="cCloudInt" type="number" min="5000" max="300000" step="1000"></div>
+        <div class="field"><label for="cCloudIntSec">Interval Kirim ESP32 (detik)</label><input id="cCloudIntSec" type="number" min="5" max="3600" step="1"></div>
       </div>
 
       <details id="advApn" style="margin-top:8px;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px">
@@ -2491,7 +2665,7 @@ function populateCfgForm(c){
   document.getElementById('cStaSsid').value = c.sta_ssid || '';
   document.getElementById('cStaPass').value = c.sta_pass || '';
   document.getElementById('cCloudUrl').value = c.cloud_url || '';
-  document.getElementById('cCloudInt').value = c.cloud_interval_ms || 10000;
+  document.getElementById('cCloudIntSec').value = Math.round((c.cloud_interval_ms || 10000) / 1000);
   document.getElementById('cCloudEn').checked = !!c.cloud_enabled;
   document.getElementById('cDevId').value = c.device_id;
   document.getElementById('cLbl1').value = c.label_1;
@@ -2628,8 +2802,9 @@ async function saveCfg(){
     label_2: document.getElementById('cLbl2').value,
     label_3: document.getElementById('cLbl3').value,
   };
+  const intSec = numVal('cCloudIntSec');
+  if(intSec !== undefined && !isNaN(intSec)) payload.cloud_interval_sec = Math.round(intSec);
   const optNums = [
-    ['cloud_interval_ms','cCloudInt'],
     ['dry_1','cDry1'],['wet_1','cWet1'],
     ['dry_2','cDry2'],['wet_2','cWet2'],
     ['dry_3','cDry3'],['wet_3','cWet3'],
@@ -2643,6 +2818,19 @@ async function saveCfg(){
     if(j.success){ populateCfgForm(j.config); toast(true,'Tersimpan di ESP32'); poll(); }
     else toast(false,'Gagal menyimpan');
   }catch(e){ toast(false,'Koneksi terputus'); }
+}
+
+async function fetchNowLocal(){
+  const btn = document.getElementById('btnFetchNow');
+  if(btn) btn.disabled = true;
+  toast(true,'Mengambil data sensor sekarang...');
+  try{
+    const r = await fetch('/api/fetch-now',{method:'POST'});
+    const j = await r.json();
+    await poll();
+    toast(!!j.success, j.message || 'Data terbaru diperbarui');
+  }catch(e){ toast(false,'Gagal mengambil data'); }
+  finally{ if(btn) btn.disabled = false; }
 }
 
 async function testCloud(){
@@ -2801,6 +2989,8 @@ void setup() {
   server.on("/api/config/reset", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/cloud-test", HTTP_POST, handleApiCloudTest);
   server.on("/api/cloud-test", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
+  server.on("/api/fetch-now", HTTP_POST, handleApiFetchNow);
+  server.on("/api/fetch-now", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/sim-reconnect", HTTP_POST, handleApiSimReconnect);
   server.on("/api/sim-reconnect", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/wifi-scan", HTTP_GET, handleApiWifiScan);
@@ -2895,13 +3085,24 @@ void loop() {
   }
 
   // 5. Kirim telemetri ke Cloud secara berkala
-  if (cfg.cloudEnabled && (now - lastCloudSendMs >= cfg.cloudIntervalMs)) {
+  if (cfg.cloudEnabled) {
     bool wifiReady = (WiFi.status() == WL_CONNECTED);
     bool simReady = (simModemReady && simGprsConnected);
     bool hasInternet = (cfg.netMode == "sim") ? simReady : (cfg.netMode == "wifi" ? wifiReady : (wifiReady || simReady));
     if (hasInternet) {
-      lastCloudSendMs = now;
-      sendToCloud();
+      if (now - lastCloudSendMs >= cfg.cloudIntervalMs) {
+        lastCloudSendMs = now;
+        lastCmdPollMs = now;
+        sendToCloud();
+      } else {
+        // 6. Cek perintah ringan dari website ("Ambil Data Sekarang" / perubahan config) saat menunggu interval kirim
+        unsigned long cmdInterval = (wifiReady && cfg.netMode != "sim") ? CMD_POLL_WIFI_MS : CMD_POLL_SIM_MS;
+        unsigned long remainingMs = cfg.cloudIntervalMs - (now - lastCloudSendMs);
+        if (remainingMs > 3000UL && (now - lastCmdPollMs >= cmdInterval)) {
+          lastCmdPollMs = now;
+          pollCloudCommand();
+        }
+      }
     }
   }
 }
