@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
 import {
@@ -22,6 +22,7 @@ import {
   ChevronDown,
   ChevronUp,
   RotateCcw,
+  RefreshCw,
   Gauge,
   BatteryCharging,
   Bot,
@@ -75,6 +76,8 @@ interface SensorRecord {
 const DEFAULT_CFG: CloudGreenhouseConfig = {
   device_id: 'ESP32-GH-001',
   send_interval_ms: 10000,
+  web_refresh_sec: 10,
+  fetch_now_seq: 0,
   dry_1: 3200,
   wet_1: 1200,
   dry_2: 3200,
@@ -272,8 +275,13 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [pumpBusy, setPumpBusy] = useState(false);
+  const [fetchingNow, setFetchingNow] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const refreshIntervalSec = Math.min(Math.max(Math.round(config.web_refresh_sec || 10), 5), 300);
+  const [countdownSec, setCountdownSec] = useState<number>(10);
+  const nextRefreshAtRef = useRef<number>(Date.now() + 10000);
 
   const notify = (ok: boolean, text: string) => {
     setToast({ ok, text });
@@ -309,15 +317,94 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
     }
   }, [deviceId, dirty]);
 
+  const fetchAllRef = useRef(fetchAll);
+  fetchAllRef.current = fetchAll;
+
   useEffect(() => {
     fetchAll();
   }, [fetchAll]);
 
   useEffect(() => {
+    nextRefreshAtRef.current = Date.now() + refreshIntervalSec * 1000;
+    setCountdownSec(refreshIntervalSec);
+  }, [refreshIntervalSec, deviceId]);
+
+  useEffect(() => {
     if (!autoRefresh) return;
-    const t = setInterval(fetchAll, 5000);
+    nextRefreshAtRef.current = Date.now() + refreshIntervalSec * 1000;
+    setCountdownSec(refreshIntervalSec);
+    const t = setInterval(() => {
+      const rem = Math.ceil((nextRefreshAtRef.current - Date.now()) / 1000);
+      if (rem <= 0) {
+        nextRefreshAtRef.current = Date.now() + refreshIntervalSec * 1000;
+        setCountdownSec(refreshIntervalSec);
+        fetchAllRef.current();
+      } else {
+        setCountdownSec(rem);
+      }
+    }, 1000);
     return () => clearInterval(t);
-  }, [autoRefresh, fetchAll]);
+  }, [autoRefresh, refreshIntervalSec]);
+
+  const handleFetchNow = async () => {
+    if (fetchingNow) return;
+    setFetchingNow(true);
+    const prevId = latest?.id || '';
+    const prevTs = latest?.received_at || latest?.timestamp || '';
+    try {
+      const cmdRes = await fetch('/api/gh/fetch-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: deviceId }),
+      });
+      const cmdJson = await cmdRes.json().catch(() => null);
+      if (!cmdRes.ok || !cmdJson?.success) {
+        throw new Error(cmdJson?.error || 'Gagal mengirim perintah ambil data');
+      }
+
+      // Tunggu data baru dari ESP32 hingga ~15 detik (polling cepat tiap 1.5 detik)
+      const deadline = Date.now() + 15000;
+      let receivedFresh = false;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const dataRes = await fetch(
+          `/api/iot/sensor-data?device_id=${encodeURIComponent(deviceId)}&limit=60`
+        );
+        if (dataRes.ok) {
+          const dj = await dataRes.json();
+          const rows: SensorRecord[] = dj.data || [];
+          const newest = rows[0];
+          const newestTs = newest?.received_at || newest?.timestamp || '';
+          const isNew =
+            !!newest &&
+            ((!prevId && !prevTs) ||
+              (!!prevId && newest.id !== prevId) ||
+              (!!prevTs && newestTs !== prevTs));
+          if (isNew) {
+            setReadings(rows);
+            setFetchError(null);
+            receivedFresh = true;
+            break;
+          }
+        }
+      }
+
+      nextRefreshAtRef.current = Date.now() + refreshIntervalSec * 1000;
+      setCountdownSec(refreshIntervalSec);
+
+      if (receivedFresh) {
+        notify(true, 'Data terbaru berhasil diambil dari ESP32.');
+      } else {
+        await fetchAll();
+        notify(false, 'ESP32 belum merespons dalam 15 detik, menampilkan data terakhir dari server.');
+      }
+    } catch (e: any) {
+      await fetchAll();
+      notify(false, e?.message || 'Gagal meminta data terbaru dari ESP32.');
+    } finally {
+      setFetchingNow(false);
+    }
+  };
 
   const latest = readings[0] || null;
 
@@ -508,7 +595,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
       : 0;
 
   const controls = (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <label htmlFor="gh-device-id" className="sr-only">
         ID Perangkat
       </label>
@@ -536,6 +623,17 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
       <button
         type="button"
+        onClick={handleFetchNow}
+        disabled={fetchingNow}
+        title="Minta ESP32 membaca sensor dan mengirim data terbaru sekarang"
+        className="inline-flex items-center gap-1.5 h-11 px-3.5 rounded-lg text-xs font-semibold bg-white text-green-700 border border-green-200 hover:bg-green-50 disabled:opacity-60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600"
+      >
+        <RefreshCw className={`w-3.5 h-3.5 ${fetchingNow ? 'animate-spin' : ''}`} strokeWidth={2} />
+        <span>{fetchingNow ? 'Mengambil...' : 'Ambil Data Sekarang'}</span>
+      </button>
+
+      <button
+        type="button"
         onClick={() => setAutoRefresh((v) => !v)}
         className={`inline-flex items-center gap-1.5 h-11 px-3.5 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600 ${
           autoRefresh
@@ -549,7 +647,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
         ) : (
           <Play className="w-3.5 h-3.5" strokeWidth={2} />
         )}
-        <span>{autoRefresh ? 'Live' : 'Jeda'}</span>
+        <span className="tabular-nums">{autoRefresh ? `Live · ${countdownSec}d` : 'Jeda'}</span>
       </button>
     </div>
   );
@@ -1589,26 +1687,54 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
             <section className="rounded-xl bg-white border border-gray-200 shadow p-5 space-y-4">
               <h2 className="text-base font-bold text-gray-800">
-                Label &amp; Interval
+                Label &amp; Timer Pengambilan Data
               </h2>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label htmlFor="cfg-interval" className="text-xs font-medium text-gray-500">
-                    Interval Kirim (ms)
+                  <label htmlFor="cfg-interval-sec" className="text-xs font-medium text-gray-500">
+                    Interval Kirim ESP32 (detik)
                   </label>
                   <input
-                    id="cfg-interval"
+                    id="cfg-interval-sec"
                     type="number"
-                    min={5000}
-                    max={300000}
-                    step={1000}
-                    value={draft.send_interval_ms}
+                    min={5}
+                    max={3600}
+                    step={1}
+                    value={Math.round((draft.send_interval_ms || 10000) / 1000)}
                     onChange={(e) => {
-                      setDraft({ ...draft, send_interval_ms: Number(e.target.value) });
+                      const sec = Number(e.target.value);
+                      setDraft({
+                        ...draft,
+                        send_interval_ms: Number.isFinite(sec) ? Math.round(sec * 1000) : 10000,
+                      });
                       setDirty(true);
                     }}
                     className="h-11 w-full px-3 rounded-lg bg-gray-50 border border-gray-200 text-sm tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-600"
                   />
+                  <p className="text-[11px] text-gray-400">Rentang 5–3600 detik (maks 1 jam)</p>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="cfg-web-refresh-sec" className="text-xs font-medium text-gray-500">
+                    Interval Refresh Website (detik)
+                  </label>
+                  <input
+                    id="cfg-web-refresh-sec"
+                    type="number"
+                    min={5}
+                    max={300}
+                    step={1}
+                    value={draft.web_refresh_sec ?? 10}
+                    onChange={(e) => {
+                      const sec = Number(e.target.value);
+                      setDraft({
+                        ...draft,
+                        web_refresh_sec: Number.isFinite(sec) ? Math.round(sec) : 10,
+                      });
+                      setDirty(true);
+                    }}
+                    className="h-11 w-full px-3 rounded-lg bg-gray-50 border border-gray-200 text-sm tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-600"
+                  />
+                  <p className="text-[11px] text-gray-400">Rentang 5–300 detik (hitung mundur Live)</p>
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="cfg-lbl1" className="text-xs font-medium text-gray-500">

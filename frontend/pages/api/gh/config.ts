@@ -5,6 +5,11 @@ import { ref, get, set } from 'firebase/database';
 export interface CloudGreenhouseConfig {
   device_id: string;
   send_interval_ms: number;
+  /** Interval auto-refresh website dalam detik (5–300 dtk, default 10 dtk) */
+  web_refresh_sec: number;
+  /** Counter perintah "Ambil Data Sekarang" untuk memicu ESP32 segera kirim data */
+  fetch_now_seq?: number;
+  fetch_now_at?: string;
   dry_1: number;
   wet_1: number;
   dry_2: number;
@@ -35,6 +40,8 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
   return {
     device_id: deviceId,
     send_interval_ms: 10000,
+    web_refresh_sec: 10,
+    fetch_now_seq: 0,
     dry_1: 3200,
     wet_1: 1200,
     dry_2: 3200,
@@ -104,7 +111,10 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const b = req.body || {};
       const next: CloudGreenhouseConfig = {
         device_id: deviceId,
-        send_interval_ms: clamp(b.send_interval_ms, 5000, 300000, current.send_interval_ms),
+        send_interval_ms: clamp(b.send_interval_ms, 5000, 3600000, current.send_interval_ms),
+        web_refresh_sec: Math.round(clamp(b.web_refresh_sec, 5, 300, current.web_refresh_sec ?? 10)),
+        fetch_now_seq: current.fetch_now_seq ?? 0,
+        ...(current.fetch_now_at ? { fetch_now_at: current.fetch_now_at } : {}),
         dry_1: clamp(b.dry_1, 0, 4095, current.dry_1),
         wet_1: clamp(b.wet_1, 0, 4095, current.wet_1),
         dry_2: clamp(b.dry_2, 0, 4095, current.dry_2),
