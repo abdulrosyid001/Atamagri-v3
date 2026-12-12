@@ -10,6 +10,7 @@ import { deviceKey } from '../../../lib/gh-pump-ai';
  * Setiap perubahan menaikkan version config agar ESP32 menerapkannya di kiriman data berikutnya.
  */
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  res.setHeader('Cache-Control', 'no-store');
   if (!db) {
     return res.status(503).json({ success: false, error: 'Firebase not configured' });
   }
@@ -40,19 +41,20 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const next: Record<string, any> = {};
 
     if (b.mode !== undefined) {
-      if (b.mode !== 'manual' && b.mode !== 'ai') {
-        return res.status(400).json({ success: false, error: "mode harus 'manual' atau 'ai'" });
+      if (b.mode !== 'manual' && b.mode !== 'ai' && b.mode !== 'local') {
+        return res.status(400).json({ success: false, error: "mode harus 'manual', 'ai', atau 'local'" });
       }
       next.pump_mode = b.mode;
     }
     if (b.on !== undefined) {
-      const mode = next.pump_mode || state.pump_mode;
-      if (mode !== 'manual') {
+      // Jika user menekan ON/OFF langsung tanpa memilih mode, otomatis alihkan ke mode Manual
+      if (b.mode !== undefined && b.mode !== 'manual') {
         return res.status(409).json({
           success: false,
           error: 'Pompa hanya bisa dinyalakan/dimatikan langsung dalam mode Manual',
         });
       }
+      next.pump_mode = 'manual';
       next.pump_on = !!b.on;
     }
     if (!Object.keys(next).length) {

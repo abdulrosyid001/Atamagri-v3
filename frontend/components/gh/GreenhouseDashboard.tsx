@@ -97,6 +97,15 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   updated_at: '',
 };
 
+function round2(v: number): number {
+  return Math.round((v + Number.EPSILON) * 100) / 100;
+}
+
+function fmtNum(v?: number | null, fallback = '--'): string {
+  if (v == null || !Number.isFinite(v)) return fallback;
+  return String(round2(v));
+}
+
 /** 4-bar cellular signal strength visual derived from CSQ (0-31) */
 function SignalBars({ csq, connected }: { csq?: number; connected: boolean }) {
   const level = !connected
@@ -156,7 +165,7 @@ function SoilRadialGauge({
       <svg
         viewBox="0 0 128 128"
         className="w-full h-full -rotate-[225deg]"
-        aria-label={`Rata-rata kelembaban tanah ${value != null ? `${value.toFixed(1)}%` : 'belum ada data'}`}
+        aria-label={`Rata-rata kelembaban tanah ${value != null ? `${fmtNum(value)}%` : 'belum ada data'}`}
       >
         <circle
           cx="64"
@@ -184,7 +193,7 @@ function SoilRadialGauge({
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center text-center pt-1">
         <span className="text-3xl font-bold text-white tabular-nums leading-none">
-          {value != null ? `${value.toFixed(0)}%` : '--'}
+          {value != null ? `${fmtNum(value)}%` : '--'}
         </span>
         <span className="text-[11px] font-medium text-green-100 mt-1">
           Rata-rata Tanah
@@ -237,9 +246,9 @@ function SoilZoneTrack({
 /** Daya PV (W): pakai sol_power_W dari INA219, atau V × I bila tidak dikirim */
 function solarPowerOf(r?: SensorRecord | null): number | undefined {
   if (!r) return undefined;
-  if (r.sol_power_W != null) return r.sol_power_W;
+  if (r.sol_power_W != null && Number.isFinite(r.sol_power_W)) return round2(r.sol_power_W);
   if (r.sol_voltage_V != null && r.sol_current_mA != null) {
-    return (r.sol_voltage_V * r.sol_current_mA) / 1000;
+    return round2((r.sol_voltage_V * r.sol_current_mA) / 1000);
   }
   return undefined;
 }
@@ -259,6 +268,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pumpBusy, setPumpBusy] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -316,7 +326,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
   const computeAvg = (r?: SensorRecord | null) => {
     if (!r) return undefined;
-    if (r.soil_moisture != null) return r.soil_moisture;
+    if (r.soil_moisture != null && Number.isFinite(r.soil_moisture)) return round2(r.soil_moisture);
     const vals = [
       r.soil_moisture_1,
       r.soil_moisture_2,
@@ -327,7 +337,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
       (v): v is number => typeof v === 'number' && !isNaN(v)
     );
     if (!vals.length) return undefined;
-    return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+    return round2(vals.reduce((a, b) => a + b, 0) / vals.length);
   };
 
   const soilStatus = (v?: number) => {
@@ -368,7 +378,32 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
   };
 
   const latestAvg = computeAvg(latest);
-  const synced = latest?.config_version != null && latest.config_version === config.version;
+  const synced = latest?.config_version != null && latest.config_version >= config.version;
+
+  const handleQuickPump = async (on: boolean) => {
+    setPumpBusy(true);
+    try {
+      const res = await fetch('/api/gh/pump', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: deviceId, mode: 'manual', on }),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.success) throw new Error(j.error || 'Gagal mengirim perintah pompa');
+      setConfig((prev) => ({
+        ...prev,
+        pump_mode: j.pump_mode || 'manual',
+        pump_on: !!j.pump_on,
+        version: j.version ?? prev.version,
+      }));
+      notify(true, on ? 'Perintah: Nyalakan pompa dikirim ke alat' : 'Perintah: Matikan pompa dikirim ke alat');
+      fetchAll();
+    } catch (e: any) {
+      notify(false, e.message || 'Gagal mengubah status pompa');
+    } finally {
+      setPumpBusy(false);
+    }
+  };
 
   const overallState = (() => {
     if (!latest) return { text: 'Menunggu Data', cls: 'bg-white/15 text-white' };
@@ -411,17 +446,17 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
         time: !isNaN(d.getTime())
           ? d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
           : '--',
-        temperature: r.temperature_C,
-        humidity: r.humidity_,
-        soil1: r.soil_moisture_1,
-        soil2: r.soil_moisture_2,
-        soil3: r.soil_moisture_3,
-        soil4: r.soil_moisture_4,
-        soil5: r.soil_moisture_5,
+        temperature: r.temperature_C != null ? round2(r.temperature_C) : undefined,
+        humidity: r.humidity_ != null ? round2(r.humidity_) : undefined,
+        soil1: r.soil_moisture_1 != null ? round2(r.soil_moisture_1) : undefined,
+        soil2: r.soil_moisture_2 != null ? round2(r.soil_moisture_2) : undefined,
+        soil3: r.soil_moisture_3 != null ? round2(r.soil_moisture_3) : undefined,
+        soil4: r.soil_moisture_4 != null ? round2(r.soil_moisture_4) : undefined,
+        soil5: r.soil_moisture_5 != null ? round2(r.soil_moisture_5) : undefined,
         soilAvg: computeAvg(r),
-        lux: r.light_lux,
-        pvVoltage: r.sol_voltage_V,
-        pvCurrent: r.sol_current_mA != null ? r.sol_current_mA / 1000 : undefined,
+        lux: r.light_lux != null ? round2(r.light_lux) : undefined,
+        pvVoltage: r.sol_voltage_V != null ? round2(r.sol_voltage_V) : undefined,
+        pvCurrent: r.sol_current_mA != null ? round2(r.sol_current_mA / 1000) : undefined,
         pvPower: solarPowerOf(r),
       };
     });
@@ -662,7 +697,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                         <span className="truncate">Suhu</span>
                       </div>
                       <div className="text-base sm:text-xl font-bold text-white tabular-nums mt-1.5 leading-tight">
-                        {latest?.temperature_C != null ? `${latest.temperature_C.toFixed(1)}°C` : '--'}
+                        {latest?.temperature_C != null ? `${fmtNum(latest.temperature_C)}°C` : '--'}
                       </div>
                     </div>
 
@@ -672,7 +707,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                         <span className="truncate">Lembab</span>
                       </div>
                       <div className="text-base sm:text-xl font-bold text-white tabular-nums mt-1.5 leading-tight">
-                        {latest?.humidity_ != null ? `${latest.humidity_.toFixed(0)}%` : '--'}
+                        {latest?.humidity_ != null ? `${fmtNum(latest.humidity_)}%` : '--'}
                       </div>
                     </div>
 
@@ -682,7 +717,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                         <span className="truncate">Cahaya</span>
                       </div>
                       <div className="text-base sm:text-xl font-bold text-white tabular-nums mt-1.5 leading-tight">
-                        {latest?.light_lux != null ? `${latest.light_lux.toFixed(0)} lx` : '--'}
+                        {latest?.light_lux != null ? `${fmtNum(latest.light_lux)} lx` : '--'}
                       </div>
                     </div>
                   </div>
@@ -734,7 +769,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                       Daya
                     </span>
                     <span className="text-sm font-bold text-gray-800 tabular-nums">
-                      {latest?.sol_voltage_V != null ? `${latest.sol_voltage_V.toFixed(2)} V` : '--'}
+                      {latest?.sol_voltage_V != null ? `${fmtNum(latest.sol_voltage_V)} V` : '--'}
                     </span>
                   </div>
                   <div className="h-2 rounded-md bg-gray-100 overflow-hidden">
@@ -744,31 +779,56 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     />
                   </div>
                   <div className="flex justify-between text-[11px] text-gray-500 mt-1 tabular-nums">
-                    <span>{latest?.sol_current_mA != null ? `${latest.sol_current_mA.toFixed(0)} mA` : '-- mA'}</span>
-                    <span>{latest?.sol_power_W != null ? `${latest.sol_power_W.toFixed(2)} W` : '-- W'}</span>
+                    <span>{latest?.sol_current_mA != null ? `${fmtNum(latest.sol_current_mA)} mA` : '-- mA'}</span>
+                    <span>{latest?.sol_power_W != null ? `${fmtNum(latest.sol_power_W)} W` : '-- W'}</span>
                   </div>
                 </div>
 
-                {/* Relay State */}
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-xs text-gray-500">
-                    <Power className="w-3.5 h-3.5" strokeWidth={2} />
-                    Pompa / Relay
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold ${
-                      latest?.relay_on
-                        ? 'bg-green-50 text-green-700'
-                        : 'bg-gray-100 text-gray-500'
-                    }`}
-                  >
+                {/* Relay State & Quick Control */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs text-gray-500">
+                      <Power className="w-3.5 h-3.5" strokeWidth={2} />
+                      Pompa / Relay
+                    </span>
                     <span
-                      className={`w-2 h-2 rounded-full ${
-                        latest?.relay_on ? 'bg-green-600' : 'bg-gray-400'
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold ${
+                        latest?.relay_on
+                          ? 'bg-green-50 text-green-700'
+                          : 'bg-gray-100 text-gray-500'
                       }`}
-                    />
-                    {latest?.relay_on == null ? '--' : latest.relay_on ? 'ON' : 'OFF'}
-                  </span>
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          latest?.relay_on ? 'bg-green-600' : 'bg-gray-400'
+                        }`}
+                      />
+                      {latest?.relay_on == null ? '--' : latest.relay_on ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={pumpBusy}
+                      onClick={() => handleQuickPump(true)}
+                      className="h-9 rounded-lg bg-green-600 text-white text-xs font-semibold hover:bg-green-700 disabled:opacity-50 transition-colors"
+                    >
+                      Nyalakan
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pumpBusy}
+                      onClick={() => handleQuickPump(false)}
+                      className="h-9 rounded-lg bg-white border border-gray-200 text-red-600 text-xs font-semibold hover:bg-red-50 disabled:opacity-50 transition-colors"
+                    >
+                      Matikan
+                    </button>
+                  </div>
+                  {config.pump_mode !== 'local' && !synced && (
+                    <div className="text-[11px] text-amber-600 font-medium">
+                      Menunggu alat menerapkan perintah ({config.pump_on ? 'ON' : 'OFF'})...
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -837,7 +897,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-3xl font-bold text-gray-800 tabular-nums">
-                        {s.v != null ? `${s.v.toFixed(0)}%` : '--'}
+                        {s.v != null ? `${fmtNum(s.v)}%` : '--'}
                       </span>
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold shrink-0 ${st.cls}`}
@@ -878,7 +938,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     Suhu
                   </div>
                   <div className="text-2xl font-bold text-gray-800 tabular-nums mt-0.5">
-                    {latest?.temperature_C != null ? `${latest.temperature_C.toFixed(1)}°C` : '--'}
+                    {latest?.temperature_C != null ? `${fmtNum(latest.temperature_C)}°C` : '--'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
                     Max {config.temp_max}°C
@@ -890,7 +950,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     Kelembaban
                   </div>
                   <div className="text-2xl font-bold text-gray-800 tabular-nums mt-0.5">
-                    {latest?.humidity_ != null ? `${latest.humidity_.toFixed(0)}%` : '--'}
+                    {latest?.humidity_ != null ? `${fmtNum(latest.humidity_)}%` : '--'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
                     Max {config.humidity_max}%
@@ -911,7 +971,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                   </span>
                 </div>
                 <div className="text-2xl font-bold text-gray-800 tabular-nums leading-none">
-                  {latest?.light_lux != null ? `${latest.light_lux.toFixed(0)} lux` : '--'}
+                  {latest?.light_lux != null ? `${fmtNum(latest.light_lux)} lux` : '--'}
                 </div>
                 <div className="h-2 rounded-md bg-gray-100 overflow-hidden">
                   <div
@@ -965,7 +1025,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                   key: 'v',
                   title: 'Tegangan PV',
                   unit: 'V',
-                  value: pvVoltage != null ? pvVoltage.toFixed(2) : '--',
+                  value: fmtNum(pvVoltage),
                   note: 'Tegangan keluaran panel',
                   icon: Gauge,
                 },
@@ -973,7 +1033,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                   key: 'a',
                   title: 'Arus PV',
                   unit: 'A',
-                  value: pvCurrentA != null ? pvCurrentA.toFixed(3) : '--',
+                  value: fmtNum(pvCurrentA),
                   note: 'Arus keluaran panel',
                   icon: Activity,
                 },
@@ -981,7 +1041,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                   key: 'w',
                   title: 'Daya PV',
                   unit: 'W',
-                  value: pvPower != null ? pvPower.toFixed(2) : '--',
+                  value: fmtNum(pvPower),
                   note: 'V × I',
                   icon: Zap,
                 },
@@ -993,8 +1053,8 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     solarToday.samples < 2
                       ? '--'
                       : solarToday.kwh >= 0.1
-                      ? solarToday.kwh.toFixed(2)
-                      : solarToday.wh.toFixed(2),
+                      ? fmtNum(solarToday.kwh)
+                      : fmtNum(solarToday.wh),
                   note: `Estimasi dari ${solarToday.samples} data hari ini`,
                   icon: BatteryCharging,
                 },
@@ -1060,8 +1120,12 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     <AreaChart data={chartData}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
                       <XAxis dataKey="time" tick={{ fontSize: 11, fill: '#6b7280' }} />
-                      <YAxis tick={{ fontSize: 11, fill: '#6b7280' }} />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#6b7280' }}
+                        tickFormatter={(v) => (typeof v === 'number' ? fmtNum(v) : v)}
+                      />
                       <Tooltip
+                        formatter={(v: any) => (typeof v === 'number' ? fmtNum(v) : v)}
                         contentStyle={{
                           backgroundColor: '#FFFFFF',
                           borderColor: '#e5e7eb',
@@ -1138,8 +1202,9 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     <LineChart data={chartData}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
                       <XAxis dataKey="time" tick={{ fontSize: 11, fill: '#6b7280' }} />
-                      <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: '#6b7280' }} />
+                      <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: '#6b7280' }} tickFormatter={(v) => (typeof v === 'number' ? fmtNum(v) : v)} />
                       <Tooltip
+                        formatter={(v: any) => (typeof v === 'number' ? fmtNum(v) : v)}
                         contentStyle={{
                           backgroundColor: '#FFFFFF',
                           borderColor: '#e5e7eb',
@@ -1157,8 +1222,12 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     <LineChart data={chartData}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
                       <XAxis dataKey="time" tick={{ fontSize: 11, fill: '#6b7280' }} />
-                      <YAxis tick={{ fontSize: 11, fill: '#6b7280' }} />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#6b7280' }}
+                        tickFormatter={(v) => (typeof v === 'number' ? fmtNum(v) : v)}
+                      />
                       <Tooltip
+                        formatter={(v: any) => (typeof v === 'number' ? fmtNum(v) : v)}
                         contentStyle={{
                           backgroundColor: '#FFFFFF',
                           borderColor: '#e5e7eb',
@@ -1173,8 +1242,12 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     <AreaChart data={chartData}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
                       <XAxis dataKey="time" tick={{ fontSize: 11, fill: '#6b7280' }} />
-                      <YAxis tick={{ fontSize: 11, fill: '#6b7280' }} />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#6b7280' }}
+                        tickFormatter={(v) => (typeof v === 'number' ? fmtNum(v) : v)}
+                      />
                       <Tooltip
+                        formatter={(v: any) => (typeof v === 'number' ? fmtNum(v) : v)}
                         contentStyle={{
                           backgroundColor: '#FFFFFF',
                           borderColor: '#e5e7eb',
@@ -1241,19 +1314,19 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                             })}
                           </td>
                           <td className="px-4 py-2.5 text-right font-semibold text-green-600 tabular-nums">
-                            {avg != null ? `${avg.toFixed(1)}%` : '--'}
+                            {avg != null ? `${fmtNum(avg)}%` : '--'}
                           </td>
                           <td className="px-4 py-2.5 text-right tabular-nums">
-                            {r.temperature_C != null ? `${r.temperature_C.toFixed(1)}°C` : '--'}
+                            {r.temperature_C != null ? `${fmtNum(r.temperature_C)}°C` : '--'}
                           </td>
                           <td className="px-4 py-2.5 text-right tabular-nums">
-                            {r.humidity_ != null ? `${r.humidity_.toFixed(0)}%` : '--'}
+                            {r.humidity_ != null ? `${fmtNum(r.humidity_)}%` : '--'}
                           </td>
                           <td className="px-4 py-2.5 text-right tabular-nums">
-                            {r.light_lux != null ? `${r.light_lux.toFixed(0)} lx` : '--'}
+                            {r.light_lux != null ? `${fmtNum(r.light_lux)} lx` : '--'}
                           </td>
                           <td className="px-4 py-2.5 text-right tabular-nums">
-                            {r.sol_voltage_V != null ? `${r.sol_voltage_V.toFixed(2)}V` : '--'}
+                            {r.sol_voltage_V != null ? `${fmtNum(r.sol_voltage_V)}V` : '--'}
                           </td>
                         </tr>
                       );

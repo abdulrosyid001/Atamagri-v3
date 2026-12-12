@@ -9,6 +9,7 @@ import { deviceKey, getDecisionLog, runPumpDecision } from '../../../lib/gh-pump
  * POST { device_id }   -> jalankan analisis sekarang (diterapkan ke pompa hanya bila mode AI)
  */
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  res.setHeader('Cache-Control', 'no-store');
   if (!db) {
     return res.status(503).json({ success: false, error: 'Firebase not configured' });
   }
