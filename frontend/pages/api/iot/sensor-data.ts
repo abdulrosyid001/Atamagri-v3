@@ -16,6 +16,9 @@ interface SensorData {
   sol_voltage_V?: number;
   sol_current_mA?: number;
   sol_power_W?: number;
+  power_source?: string;
+  esp_vdd_V?: number;
+  sim_vbat_V?: number;
   soil_moisture?: number;
   soil_moisture_1?: number;
   soil_moisture_2?: number;
@@ -200,7 +203,10 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
       light: sensorRecord.light_lux,
       voltage: sensorRecord.sol_voltage_V,
       current: sensorRecord.sol_current_mA,
-      power: sensorRecord.sol_power_W
+      power: sensorRecord.sol_power_W,
+      power_source: sensorRecord.power_source,
+      esp_vdd_V: sensorRecord.esp_vdd_V,
+      sim_vbat_V: sensorRecord.sim_vbat_V
     });
 
     // Simpan ke Realtime Database

@@ -62,6 +62,9 @@ interface SensorRecord {
   sol_voltage_V?: number;
   sol_current_mA?: number;
   sol_power_W?: number;
+  power_source?: string;
+  esp_vdd_V?: number;
+  sim_vbat_V?: number;
   relay_on?: boolean;
   net_mode?: string;
   sim_csq?: number;
@@ -461,10 +464,18 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
       };
     });
 
-  // --- Solar Monitoring (INA219) ---
+  // --- Solar & ESP32 Power Monitoring (INA219 atau fallback internal ESP32 + SIM7600) ---
   const pvVoltage = latest?.sol_voltage_V;
   const pvCurrentA = latest?.sol_current_mA != null ? latest.sol_current_mA / 1000 : undefined;
   const pvPower = solarPowerOf(latest);
+  const powerSource = latest?.power_source;
+  const isEspPowerEst = powerSource === 'esp32_est' || powerSource === 'esp32_sim';
+  const powerSourceLabel =
+    powerSource === 'esp32_sim'
+      ? 'ESP32 + SIM VBAT (Est.)'
+      : powerSource === 'esp32_est'
+      ? 'ESP32 3.3V (Est.)'
+      : 'INA219';
   const solarLive = isOnline && pvVoltage != null;
 
   // Energi hari ini: integrasi trapesium daya (W) terhadap waktu dari data hari ini yang termuat.
@@ -489,7 +500,11 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
   const lightInfo = lightLevelLabel(latest?.light_lux);
   const voltPct =
     latest?.sol_voltage_V != null
-      ? Math.min(Math.max(((latest.sol_voltage_V - 3.0) / 11.0) * 100, 5), 100)
+      ? powerSource === 'esp32_est'
+        ? Math.min(Math.max(((latest.sol_voltage_V - 2.7) / 0.7) * 100, 5), 100)
+        : powerSource === 'esp32_sim'
+        ? Math.min(Math.max(((latest.sol_voltage_V - 3.3) / 1.2) * 100, 5), 100)
+        : Math.min(Math.max(((latest.sol_voltage_V - 3.0) / 11.0) * 100, 5), 100)
       : 0;
 
   const controls = (
@@ -761,12 +776,17 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                   )}
                 </div>
 
-                {/* Power INA219 */}
+                {/* Power INA219 / ESP32 Internal */}
                 <div className="pb-3 border-b border-gray-100">
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="inline-flex items-center gap-1.5 text-xs text-gray-500">
                       <Zap className="w-3.5 h-3.5 text-amber-600" strokeWidth={2} />
                       Daya
+                      {latest?.sol_voltage_V != null && (
+                        <span className="px-1.5 py-0.5 rounded bg-gray-100 text-[10px] font-semibold text-gray-600">
+                          {isEspPowerEst ? 'ESP32 Est.' : 'INA219'}
+                        </span>
+                      )}
                     </span>
                     <span className="text-sm font-bold text-gray-800 tabular-nums">
                       {latest?.sol_voltage_V != null ? `${fmtNum(latest.sol_voltage_V)} V` : '--'}
@@ -779,9 +799,27 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     />
                   </div>
                   <div className="flex justify-between text-[11px] text-gray-500 mt-1 tabular-nums">
-                    <span>{latest?.sol_current_mA != null ? `${fmtNum(latest.sol_current_mA)} mA` : '-- mA'}</span>
-                    <span>{latest?.sol_power_W != null ? `${fmtNum(latest.sol_power_W)} W` : '-- W'}</span>
+                    <span>
+                      {latest?.sol_current_mA != null
+                        ? `${isEspPowerEst ? '~' : ''}${fmtNum(latest.sol_current_mA)} mA`
+                        : '-- mA'}
+                    </span>
+                    <span>
+                      {latest?.sol_power_W != null
+                        ? `${isEspPowerEst ? '~' : ''}${fmtNum(latest.sol_power_W)} W`
+                        : '-- W'}
+                    </span>
                   </div>
+                  {isEspPowerEst && (latest?.esp_vdd_V != null || latest?.sim_vbat_V != null) && (
+                    <div className="text-[10px] text-gray-400 mt-1 tabular-nums">
+                      {[
+                        latest?.esp_vdd_V != null ? `VDD ESP32: ${fmtNum(latest.esp_vdd_V)} V` : null,
+                        latest?.sim_vbat_V != null ? `VBAT SIM: ${fmtNum(latest.sim_vbat_V)} V` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' • ')}
+                    </div>
+                  )}
                 </div>
 
                 {/* Relay State & Quick Control */}
@@ -983,19 +1021,34 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
             </div>
           </section>
 
-          {/* Solar Monitoring (Panel Surya / INA219) */}
+          {/* Solar & Daya Monitoring (Panel Surya INA219 / Fallback Internal ESP32) */}
           <section className="rounded-xl bg-white border border-gray-200 shadow p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-gray-800 flex items-center gap-2">
                   <Sun className="w-4 h-4 text-amber-500" strokeWidth={2} />
-                  Solar Monitoring
+                  Solar & Daya Monitoring
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Pantau karakteristik keluaran panel surya.
+                  {isEspPowerEst
+                    ? `Tegangan internal ESP32${
+                        latest?.sim_vbat_V != null ? ' & VBAT SIM7600' : ''
+                      } dengan estimasi konsumsi daya (tanpa sensor INA219).`
+                    : 'Pantau karakteristik keluaran panel surya dan suplai daya.'}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {pvVoltage != null && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold ${
+                      isEspPowerEst
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : 'bg-blue-50 text-blue-700 border border-blue-200'
+                    }`}
+                  >
+                    {powerSourceLabel}
+                  </span>
+                )}
                 <span
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold ${
                     solarLive ? 'bg-green-50 text-green-700' : 'bg-gray-100 text-gray-500'
@@ -1023,26 +1076,40 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               {[
                 {
                   key: 'v',
-                  title: 'Tegangan PV',
+                  title: isEspPowerEst
+                    ? latest?.sim_vbat_V != null
+                      ? 'Tegangan SIM VBAT'
+                      : 'Tegangan ESP32'
+                    : 'Tegangan PV',
                   unit: 'V',
                   value: fmtNum(pvVoltage),
-                  note: 'Tegangan keluaran panel',
+                  note: isEspPowerEst
+                    ? latest?.sim_vbat_V != null
+                      ? latest?.esp_vdd_V != null
+                        ? `Suplai SIM7600 • VDD ESP ${fmtNum(latest.esp_vdd_V)} V`
+                        : 'Tegangan suplai modem SIM7600'
+                      : 'Rel internal 3.3V ESP32'
+                    : 'Tegangan keluaran panel',
                   icon: Gauge,
                 },
                 {
                   key: 'a',
-                  title: 'Arus PV',
+                  title: isEspPowerEst ? 'Arus ESP32 (Est.)' : 'Arus PV',
                   unit: 'A',
-                  value: fmtNum(pvCurrentA),
-                  note: 'Arus keluaran panel',
+                  value: pvCurrentA != null ? `${isEspPowerEst ? '~' : ''}${fmtNum(pvCurrentA)}` : '--',
+                  note: isEspPowerEst
+                    ? latest?.sol_current_mA != null
+                      ? `~${fmtNum(latest.sol_current_mA)} mA (estimasi beban aktif)`
+                      : 'Estimasi arus beban aktif ESP32'
+                    : 'Arus keluaran panel',
                   icon: Activity,
                 },
                 {
                   key: 'w',
-                  title: 'Daya PV',
+                  title: isEspPowerEst ? 'Daya ESP32 (Est.)' : 'Daya PV',
                   unit: 'W',
-                  value: fmtNum(pvPower),
-                  note: 'V × I',
+                  value: pvPower != null ? `${isEspPowerEst ? '~' : ''}${fmtNum(pvPower)}` : '--',
+                  note: isEspPowerEst ? 'V × I (estimasi software)' : 'V × I',
                   icon: Zap,
                 },
                 {
@@ -1085,7 +1152,9 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-gray-800">Kurva keluaran panel</h3>
+                <h3 className="text-sm font-semibold text-gray-800">
+                  {isEspPowerEst ? 'Kurva tegangan & daya ESP32' : 'Kurva keluaran panel'}
+                </h3>
                 <div className="inline-flex p-1 rounded-lg bg-gray-50 border border-gray-100">
                   {(
                     [
@@ -1112,7 +1181,9 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
               {chartData.filter((d) => d.pvVoltage != null || d.pvPower != null).length < 2 ? (
                 <div className="h-48 flex items-center justify-center text-sm text-gray-500 rounded-xl bg-gray-50 border border-gray-100">
-                  Menunggu minimal 2 data panel surya untuk menampilkan kurva.
+                  {isEspPowerEst
+                    ? 'Menunggu minimal 2 data tegangan/daya untuk menampilkan kurva.'
+                    : 'Menunggu minimal 2 data panel surya untuk menampilkan kurva.'}
                 </div>
               ) : (
                 <div className="h-56 w-full">

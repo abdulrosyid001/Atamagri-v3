@@ -27,6 +27,9 @@
 #include <Adafruit_INA219.h>
 #include <LiquidCrystal_I2C.h>
 
+// Internal ESP32 ROM PHY VDD33 reader (fallback tegangan rel 3.3V tanpa sensor eksternal)
+extern "C" int rom_phy_get_vdd33();
+
 // --- SIM7600G-H Cellular + TLS Libraries ---
 #define TINY_GSM_MODEM_SIM7600
 #define TINY_GSM_RX_BUFFER 1024
@@ -95,6 +98,26 @@ String simOperator = "";
 String simLocalIp = "";
 String simDiagMsg = "Belum diinisialisasi";
 String simCardState = "UNKNOWN";
+float simVbatV = 0.0f;
+bool simVbatValid = false;
+float espVddEmaV = 0.0f;
+int lastVdd33Raw = 0;
+
+enum PowerSourceType : uint8_t {
+  PWR_SRC_NONE = 0,
+  PWR_SRC_INA219 = 1,
+  PWR_SRC_ESP32_SIM = 2,
+  PWR_SRC_ESP32_EST = 3
+};
+
+const char* getPowerSourceName(uint8_t src) {
+  switch (src) {
+    case PWR_SRC_INA219:    return "ina219";
+    case PWR_SRC_ESP32_SIM: return "esp32_sim";
+    case PWR_SRC_ESP32_EST: return "esp32_est";
+    default:                return "none";
+  }
+}
 
 // WiFi STA non-blocking connect guard (prevents STA scan from killing SoftAP!)
 bool staConnecting = false;
@@ -156,11 +179,17 @@ struct SensorReading {
   float currentMa;
   float powerW;
   bool inaValid;
+  bool powerValid;
+  uint8_t powerSource;
+  float espVddV;
+  bool espVddValid;
+  float simVbatV;
+  bool simVbatValid;
   bool relayOn;
   uint32_t rtcUnix;
 };
 
-SensorReading latest = {0, 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, false, 0.0f, false, 0.0f, 0.0f, 0.0f, false, false, 0};
+SensorReading latest = {0, 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, false, 0.0f, false, 0.0f, 0.0f, 0.0f, false, false, PWR_SRC_NONE, 0.0f, false, 0.0f, false, false, 0};
 
 // Ring buffer for last 30 readings
 const int HISTORY_SIZE = 30;
@@ -631,14 +660,112 @@ bool probeSimBaudrate() {
   return false;
 }
 
+// Forward declaration for raw AT helper
+String sendRawAT(const char* cmd, unsigned long timeoutMs = 1500);
+
+// Baca tegangan suplai VBAT modem SIM7600G-H via AT+CBC (format: "+CBC: 3.925V" atau "+CBC: 0,100,4150")
+bool readSim7600Vbat() {
+  if (!simModemReady) {
+    simVbatValid = false;
+    return false;
+  }
+  String resp = sendRawAT("AT+CBC", 1000);
+  int idx = resp.indexOf("+CBC:");
+  if (idx < 0) return false;
+
+  String line = resp.substring(idx + 5);
+  int nl = line.indexOf('\n');
+  if (nl >= 0) line = line.substring(0, nl);
+  line.replace("\r", "");
+  line.trim();
+
+  float v = 0.0f;
+  int lastComma = line.lastIndexOf(',');
+  if (lastComma >= 0) {
+    String mvStr = line.substring(lastComma + 1);
+    mvStr.trim();
+    v = mvStr.toFloat();
+    if (v > 100.0f) v /= 1000.0f; // mV -> V
+  } else {
+    line.replace("V", "");
+    line.replace("v", "");
+    line.trim();
+    v = line.toFloat();
+    if (v > 100.0f) v /= 1000.0f;
+  }
+
+  if (v >= 2.5f && v <= 6.0f) {
+    simVbatV = round(v * 100.0f) / 100.0f;
+    simVbatValid = true;
+    return true;
+  }
+  return false;
+}
+
+// Baca tegangan rel internal 3.3V ESP32 via ROM PHY VDD33 (tanpa komponen eksternal)
+bool readEsp32InternalVdd(float &outV) {
+  if (WiFi.getMode() == WIFI_OFF) return false;
+  long sum = 0;
+  int validCount = 0;
+  for (int i = 0; i < 8; i++) {
+    int raw = rom_phy_get_vdd33();
+    if (raw >= 2400 && raw <= 9000) {
+      sum += raw;
+      validCount++;
+    }
+    delayMicroseconds(120);
+  }
+  if (validCount == 0) return false;
+
+  int rawAvg = (int)(sum / validCount);
+  lastVdd33Raw = rawAvg;
+
+  float v = 0.0f;
+  if (rawAvg >= 4500 && rawAvg <= 7800) {
+    // Skala Q11 ROM PHY ESP32-D0WD-V3 (1/2048 V -> raw ~6832 ~= 3.34V)
+    v = (float)rawAvg / 2048.0f;
+  } else if (rawAvg >= 2400 && rawAvg <= 3700) {
+    // Revisi silikon/SDK yang mengembalikan langsung dalam mV
+    v = (float)rawAvg / 1000.0f;
+  } else {
+    return false;
+  }
+
+  v = constrain(v, 2.40f, 3.65f);
+  if (espVddEmaV <= 0.1f) {
+    espVddEmaV = v;
+  } else {
+    // Smoothing ringan untuk meredam ripple saat burst TX WiFi
+    espVddEmaV = (0.30f * v) + (0.70f * espVddEmaV);
+  }
+  outV = round(espVddEmaV * 100.0f) / 100.0f;
+  return true;
+}
+
+// Estimasi arus konsumsi sistem ESP32 (mA) berdasarkan subsistem aktif saat tanpa INA219
+float estimateEsp32CurrentMa() {
+  float estMa = 120.0f; // ESP32 @ 240MHz + WiFi SoftAP aktif (WiFi.setSleep(false))
+  if (WiFi.status() == WL_CONNECTED) estMa += 25.0f;
+  else if (staConnecting) estMa += 35.0f;
+  estMa += (float)WiFi.softAPgetStationNum() * 6.0f;
+  if (lcdOk) estMa += 25.0f;   // Backlight & controller LCD 20x4 I2C
+  estMa += 12.0f;              // DHT22 + RTC DS3231 + BH1750 + 3x Soil Moisture
+  if (relayState) estMa += 70.0f; // Kumparan relay 5V aktif
+  if (simGprsConnected) estMa += 130.0f;
+  else if (simModemReady) estMa += 45.0f;
+  return round(estMa * 10.0f) / 10.0f;
+}
+
 void refreshSimStatus() {
   if (!simModemReady) {
     simGprsConnected = false;
     simSignalCsq = 99;
+    simVbatValid = false;
     return;
   }
   simSignalCsq = modem.getSignalQuality();
   simGprsConnected = modem.isGprsConnected();
+  readSim7600Vbat();
   if (simGprsConnected && simOperator.length() == 0) {
     simOperator = modem.getOperator();
   }
@@ -651,7 +778,7 @@ void refreshSimStatus() {
 }
 
 // Helper: kirim perintah AT dan kembalikan respons singkat
-String sendRawAT(const char* cmd, unsigned long timeoutMs = 1500) {
+String sendRawAT(const char* cmd, unsigned long timeoutMs) {
   while (SerialAT.available()) SerialAT.read();
   SerialAT.print(cmd);
   SerialAT.print("\r\n");
@@ -703,6 +830,7 @@ bool initAndConnectSim7600(bool doPowerPulse) {
   if (!atOk) {
     simModemReady = false;
     simGprsConnected = false;
+    simVbatValid = false;
     simCardState = "NO_MODEM";
     simDiagMsg = "Tidak ada respons AT (cek daya 5V 2A, TX/RX silang, & LED PWR/NET)";
     Serial.println("[SIM7600] " + simDiagMsg);
@@ -711,6 +839,7 @@ bool initAndConnectSim7600(bool doPowerPulse) {
 
   modem.init();
   simModemReady = true;
+  readSim7600Vbat();
   String info = modem.getModemInfo();
   Serial.println("[SIM7600] Modem Info: " + info);
 
@@ -798,6 +927,7 @@ bool initAndConnectSim7600(bool doPowerPulse) {
 
   simGprsConnected = true;
   simLocalIp = modem.getLocalIP();
+  readSim7600Vbat();
   simDiagMsg = "4G Terhubung (" + simOperator + ", IP " + simLocalIp + ")";
   Serial.println("[SIM7600] " + simDiagMsg);
   return true;
@@ -875,7 +1005,7 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
 
 // --- BUILD TELEMETRY JSON (Matches /api/iot/sensor-data) ---
 String buildTelemetryPayload(const char* transportName) {
-  StaticJsonDocument<768> doc;
+  StaticJsonDocument<1024> doc;
   doc["device_id"] = cfg.deviceId;
   doc["timestamp"] = getISOTimestamp();
   doc["config_version"] = cfg.configVersion;
@@ -894,10 +1024,17 @@ String buildTelemetryPayload(const char* transportName) {
   if (latest.luxValid) {
     doc["light_lux"] = latest.lux;
   }
-  if (latest.inaValid) {
+  if (latest.powerValid) {
     doc["sol_voltage_V"] = latest.busVoltageV;
     doc["sol_current_mA"] = latest.currentMa;
     doc["sol_power_W"] = latest.powerW;
+    doc["power_source"] = getPowerSourceName(latest.powerSource);
+  }
+  if (latest.espVddValid) {
+    doc["esp_vdd_V"] = latest.espVddV;
+  }
+  if (latest.simVbatValid) {
+    doc["sim_vbat_V"] = latest.simVbatV;
   }
   doc["relay_on"] = latest.relayOn;
   doc["net_mode"] = transportName;
@@ -1264,19 +1401,65 @@ void readSensors() {
     }
   }
 
+  // Deteksi ulang INA219 berkala jika baru dipasang ke bus I2C
+  if (!ina219Ok) {
+    static unsigned long lastInaRetryMs = 0;
+    if (millis() - lastInaRetryMs >= 15000) {
+      lastInaRetryMs = millis();
+      if (checkI2CAddress(0x40) && ina219.begin()) {
+        ina219Ok = true;
+        Serial.println("[I2C] INA219 terdeteksi otomatis di alamat 0x40");
+      }
+    }
+  }
+
+  float espVdd = 0.0f;
+  bool espVddOk = readEsp32InternalVdd(espVdd);
+
   float busV = 0.0f, currMa = 0.0f, pwrW = 0.0f;
   bool iOk = false;
+  bool pOk = false;
+  uint8_t pSrc = PWR_SRC_NONE;
+
   if (ina219Ok) {
-    busV = ina219.getBusVoltage_V();
-    currMa = ina219.getCurrent_mA();
-    if (!isnan(busV) && !isnan(currMa)) {
-      if (busV < 0) busV = 0;
-      if (currMa < 0) currMa = 0;
-      busV = round(busV * 100.0f) / 100.0f;
-      currMa = round(currMa * 10.0f) / 10.0f;
-      pwrW = round(((busV * currMa) / 1000.0f) * 100.0f) / 100.0f;
-      iOk = true;
+    if (!checkI2CAddress(0x40)) {
+      ina219Ok = false;
+    } else {
+      busV = ina219.getBusVoltage_V();
+      currMa = ina219.getCurrent_mA();
+      if (!isnan(busV) && !isnan(currMa)) {
+        if (busV < 0) busV = 0;
+        if (currMa < 0) currMa = 0;
+        busV = round(busV * 100.0f) / 100.0f;
+        currMa = round(currMa * 10.0f) / 10.0f;
+        pwrW = round(((busV * currMa) / 1000.0f) * 100.0f) / 100.0f;
+        iOk = true;
+        pOk = true;
+        pSrc = PWR_SRC_INA219;
+      } else {
+        ina219Ok = false;
+      }
     }
+  }
+
+  // Fallback software-only (tanpa sensor arus eksternal):
+  // Prioritaskan tegangan VBAT SIM7600 (AT+CBC) bila aktif, jika tidak gunakan rel internal 3.3V ESP32
+  if (!iOk) {
+    if (simVbatValid) {
+      busV = simVbatV;
+      pSrc = PWR_SRC_ESP32_SIM;
+      pOk = true;
+    } else if (espVddOk) {
+      busV = espVdd;
+      pSrc = PWR_SRC_ESP32_EST;
+      pOk = true;
+    } else {
+      busV = 3.30f;
+      pSrc = PWR_SRC_ESP32_EST;
+      pOk = true;
+    }
+    currMa = estimateEsp32CurrentMa();
+    pwrW = round(((busV * currMa) / 1000.0f) * 100.0f) / 100.0f;
   }
 
   uint32_t unixTs = 0;
@@ -1314,6 +1497,12 @@ void readSensors() {
   latest.currentMa = currMa;
   latest.powerW = pwrW;
   latest.inaValid = iOk;
+  latest.powerValid = pOk;
+  latest.powerSource = pSrc;
+  latest.espVddV = espVdd;
+  latest.espVddValid = espVddOk;
+  latest.simVbatV = simVbatV;
+  latest.simVbatValid = simVbatValid;
   latest.relayOn = relayState;
   latest.rtcUnix = unixTs;
 
@@ -1329,9 +1518,18 @@ void readSensors() {
   Serial.print("S3="); Serial.print(s3); Serial.print("% ("); Serial.print(adc3); Serial.println(")");
   Serial.print("Udara  : "); Serial.print(t, 1); Serial.print(" C | Lembab: "); Serial.print(h, 1);
   Serial.println("% (DHT22 GPIO " + String(activeDhtPin) + (dOk ? " OK)" : " ERR)"));
-  Serial.print("Cahaya : "); Serial.print(lux, 1); Serial.print(" lux | Daya: ");
-  Serial.print(busV, 2); Serial.print("V @ "); Serial.print(currMa, 1); Serial.print("mA (");
-  Serial.print(pwrW, 2); Serial.println("W)");
+  Serial.print("Cahaya : "); Serial.print(lux, 1); Serial.print(" lux | Daya [");
+  Serial.print(getPowerSourceName(pSrc)); Serial.print("]: ");
+  Serial.print(busV, 2); Serial.print("V @ "); Serial.print(iOk ? "" : "~");
+  Serial.print(currMa, 1); Serial.print("mA ("); Serial.print(iOk ? "" : "~");
+  Serial.print(pwrW, 2); Serial.print("W)");
+  if (espVddOk) {
+    Serial.print(" | ESP_VDD="); Serial.print(espVdd, 2); Serial.print("V (raw:"); Serial.print(lastVdd33Raw); Serial.print(")");
+  }
+  if (simVbatValid) {
+    Serial.print(" | SIM_VBAT="); Serial.print(simVbatV, 2); Serial.print("V");
+  }
+  Serial.println();
   Serial.print("Status : Relay="); Serial.print(relayState ? "ON" : "OFF");
   Serial.print(" | SIM="); Serial.print(simGprsConnected ? ("4G CSQ:" + String(simSignalCsq)) : "Offline");
   Serial.print(" | WiFi="); Serial.println(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "Offline");
@@ -1487,7 +1685,17 @@ void updateLcdDisplay() {
       snprintf(line2, sizeof(line2), "Server: Gagal (%d)", lastCloudHttpCode);
     }
     if (latest.inaValid) {
-      snprintf(line3, sizeof(line3), "Daya  : %.1fV  %.1fW", latest.busVoltageV, latest.powerW);
+      if (latest.busVoltageV >= 10.0f || latest.powerW >= 10.0f) {
+        snprintf(line3, sizeof(line3), "Daya : %.1fV  %.1fW", latest.busVoltageV, latest.powerW);
+      } else {
+        snprintf(line3, sizeof(line3), "Daya : %.2fV  %.2fW", latest.busVoltageV, latest.powerW);
+      }
+    } else if (latest.powerValid) {
+      if (latest.powerW >= 10.0f) {
+        snprintf(line3, sizeof(line3), "Daya : %.2fV ~%.1fW", latest.busVoltageV, latest.powerW);
+      } else {
+        snprintf(line3, sizeof(line3), "Daya : %.2fV ~%.2fW", latest.busVoltageV, latest.powerW);
+      }
     } else {
       snprintf(line3, sizeof(line3), "WiFi  : atamagri.gh");
     }
@@ -1575,6 +1783,12 @@ void handleApiSensorData() {
   cur["sol_current_mA"] = latest.currentMa;
   cur["sol_power_W"] = latest.powerW;
   cur["ina_valid"] = latest.inaValid;
+  cur["power_valid"] = latest.powerValid;
+  cur["power_source"] = getPowerSourceName(latest.powerSource);
+  cur["esp_vdd_V"] = latest.espVddV;
+  cur["esp_vdd_valid"] = latest.espVddValid;
+  cur["sim_vbat_V"] = latest.simVbatV;
+  cur["sim_vbat_valid"] = latest.simVbatValid;
   cur["relay_on"] = latest.relayOn;
 
   JsonArray hist = doc.createNestedArray("history");
@@ -1982,8 +2196,9 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
 
         <div class="op-row">
           <div>
-            <div style="font-size:11px;color:var(--muted)">Daya (INA219)</div>
+            <div style="font-size:11px;color:var(--muted)" id="pwrLabel">Daya (ESP32)</div>
             <strong style="font-size:15px" id="valVolt">-- V</strong>
+            <div style="font-size:10px;color:var(--muted)" id="valVsub"></div>
           </div>
           <div style="text-align:right;font-size:12px;color:var(--muted)">
             <div id="valCurr">-- mA</div>
@@ -2317,9 +2532,19 @@ async function poll(){
     document.getElementById('valTemp').textContent = d.dht_valid ? fmt2(d.temperature_C)+'°C' : '--';
     document.getElementById('valHum').textContent = d.dht_valid ? fmt2(d.humidity_)+'%' : '--';
     document.getElementById('valLux').textContent = d.lux_valid ? fmt2(d.light_lux)+' lx' : '--';
-    document.getElementById('valVolt').textContent = d.ina_valid ? fmt2(d.sol_voltage_V)+' V' : '-- V';
-    document.getElementById('valCurr').textContent = d.ina_valid ? fmt2(d.sol_current_mA)+' mA' : '-- mA';
-    document.getElementById('valPwr').textContent = d.ina_valid ? fmt2(d.sol_power_W)+' W' : '-- W';
+    const pValid = !!(d.power_valid || d.ina_valid);
+    const isEst = !d.ina_valid && pValid;
+    const pLbl = d.ina_valid
+      ? 'Daya (INA219)'
+      : (d.power_source === 'esp32_sim' ? 'Daya ESP32 + SIM (Est.)' : 'Daya ESP32 3.3V (Est.)');
+    document.getElementById('pwrLabel').textContent = pLbl;
+    document.getElementById('valVolt').textContent = pValid ? fmt2(d.sol_voltage_V)+' V' : '-- V';
+    document.getElementById('valCurr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_current_mA)+' mA' : '-- mA';
+    document.getElementById('valPwr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_power_W)+' W' : '-- W';
+    const subParts = [];
+    if(d.esp_vdd_valid) subParts.push('VDD ' + fmt2(d.esp_vdd_V) + 'V');
+    if(d.sim_vbat_valid) subParts.push('SIM ' + fmt2(d.sim_vbat_V) + 'V');
+    document.getElementById('valVsub').textContent = subParts.join(' · ');
 
     const rb = document.getElementById('rlyBadge');
     rb.textContent = d.relay_on ? 'ON' : 'OFF';

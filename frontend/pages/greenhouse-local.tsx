@@ -248,14 +248,16 @@ export default function GreenhouseLocalDashboard() {
       const time = !isNaN(date.getTime())
         ? date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         : '--';
+      const r2 = (v?: number | null) =>
+        v != null && Number.isFinite(v) ? Math.round((v + Number.EPSILON) * 100) / 100 : undefined;
       return {
         time,
-        temperature: r.temperature_C,
-        humidity: r.humidity_,
-        soil1: r.soil_moisture_1,
-        soil2: r.soil_moisture_2,
-        soil3: r.soil_moisture_3,
-        soilAvg: r.soil_moisture,
+        temperature: r2(r.temperature_C),
+        humidity: r2(r.humidity_),
+        soil1: r2(r.soil_moisture_1),
+        soil2: r2(r.soil_moisture_2),
+        soil3: r2(r.soil_moisture_3),
+        soilAvg: r2(r.soil_moisture),
       };
     });
 
@@ -690,15 +692,15 @@ export default function GreenhouseLocalDashboard() {
                               {r.humidity_ != null ? `${r.humidity_.toFixed(1)}%` : '--'}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap">
-                              {r.soil_moisture_1 != null ? `${r.soil_moisture_1}%` : '--'}
+                              {r.soil_moisture_1 != null ? `${fmtNum(r.soil_moisture_1)}%` : '--'}
                               {r.soil_adc_1 != null && <span className="text-xs text-slate-400 ml-1">({r.soil_adc_1})</span>}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap">
-                              {r.soil_moisture_2 != null ? `${r.soil_moisture_2}%` : '--'}
+                              {r.soil_moisture_2 != null ? `${fmtNum(r.soil_moisture_2)}%` : '--'}
                               {r.soil_adc_2 != null && <span className="text-xs text-slate-400 ml-1">({r.soil_adc_2})</span>}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap">
-                              {r.soil_moisture_3 != null ? `${r.soil_moisture_3}%` : '--'}
+                              {r.soil_moisture_3 != null ? `${fmtNum(r.soil_moisture_3)}%` : '--'}
                               {r.soil_adc_3 != null && <span className="text-xs text-slate-400 ml-1">({r.soil_adc_3})</span>}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap font-semibold text-emerald-700">

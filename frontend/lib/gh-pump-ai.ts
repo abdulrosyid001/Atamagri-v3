@@ -60,6 +60,13 @@ function round2(v: number): number {
   return Math.round((v + Number.EPSILON) * 100) / 100;
 }
 
+function fmtDecimalsInText(text: string): string {
+  return text.replace(/(?<![.\d])-?\d+\.\d{3,}(?![.\d])/g, (match) => {
+    const n = Number(match);
+    return Number.isFinite(n) ? String(round2(n)) : match;
+  });
+}
+
 function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? round2(v) : undefined;
 }
@@ -319,6 +326,15 @@ export async function runPumpDecision(
   if (stale && latest) {
     decision.reason = `Data sensor sudah ${Math.round(dataAgeMs / 60000)} menit tidak diperbarui, pompa tidak diubah. ${decision.reason}`;
   }
+
+  // Pastikan seluruh angka desimal pada teks AI/pengaman maksimal 2 digit di belakang koma
+  decision = {
+    ...decision,
+    confidence: round2(decision.confidence),
+    reason: fmtDecimalsInText(decision.reason),
+    summary: fmtDecimalsInText(decision.summary),
+    recommendations: decision.recommendations.map((s) => fmtDecimalsInText(s)),
+  };
 
   const willApply = mode === 'ai' && !stale && !!latest && (decision.action === 'ON') !== !!cfg.pump_on;
   const nowIso = new Date().toISOString();

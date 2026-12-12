@@ -33,6 +33,15 @@ const fmtNum = (v?: number | null) => {
   return String(Math.round((v + Number.EPSILON) * 100) / 100);
 };
 
+/** Rapikan angka desimal > 2 digit di dalam teks (termasuk riwayat lama dari Firebase) */
+const fmtDecimalsInText = (text?: string | null) => {
+  if (!text) return '';
+  return text.replace(/(?<![.\d])-?\d+\.\d{3,}(?![.\d])/g, (match) => {
+    const n = Number(match);
+    return Number.isFinite(n) ? fmtNum(n) : match;
+  });
+};
+
 const fmtTime = (iso?: string) => {
   if (!iso) return '--';
   const d = new Date(iso);
@@ -327,7 +336,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                   Pompa sebaiknya {aiLatest.action === 'ON' ? 'menyala' : 'mati'}
                 </span>
               </div>
-              <p className="text-sm text-gray-800 leading-relaxed">{aiLatest.reason}</p>
+              <p className="text-sm text-gray-800 leading-relaxed">{fmtDecimalsInText(aiLatest.reason)}</p>
               <p className={`text-xs ${muted}`}>
                 {sourceLabel(aiLatest)} · keyakinan {pct(aiLatest.confidence)} ·{' '}
                 {aiLatest.applied
@@ -356,7 +365,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
             {aiLatest.summary && (
               <div className="px-5 sm:px-6 py-5 space-y-1.5">
                 <h3 className={sectionTitle}>Rangkuman</h3>
-                <p className="text-sm text-gray-800 leading-relaxed">{aiLatest.summary}</p>
+                <p className="text-sm text-gray-800 leading-relaxed">{fmtDecimalsInText(aiLatest.summary)}</p>
               </div>
             )}
 
@@ -368,7 +377,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                   {aiLatest.recommendations.map((r, i) => (
                     <li key={i} className="flex gap-3 text-sm text-gray-800 leading-relaxed">
                       <span className="w-5 shrink-0 text-right font-semibold text-green-600 tabular-nums">{i + 1}.</span>
-                      <span>{r}</span>
+                      <span>{fmtDecimalsInText(r)}</span>
                     </li>
                   ))}
                 </ol>
@@ -408,7 +417,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                       <span className="font-semibold text-gray-800">{d.action}</span>
                       {d.applied && <span className="text-xs text-blue-600">dikirim</span>}
                     </div>
-                    <p className="text-sm text-gray-800 mt-0.5">{d.reason}</p>
+                    <p className="text-sm text-gray-800 mt-0.5">{fmtDecimalsInText(d.reason)}</p>
                     <p className={`text-xs ${muted} mt-0.5`}>
                       {d.mode === 'ai' ? 'Mode AI' : d.mode === 'manual' ? 'Mode manual' : 'Diatur alat'} ·{' '}
                       {sourceLabel(d)}
