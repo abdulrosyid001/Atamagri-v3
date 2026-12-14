@@ -70,10 +70,15 @@ int activeDhtPin = DHTPIN_PRIMARY;
 int dhtFailStreak = 0;
 int bhFailStreak = 0;
 float totalEnergyWh = 0.0f;
+float totalLoadEnergyWh = 0.0f;
 unsigned long lastEnergyMs = 0;
 RTC_DS3231 rtc;
 BH1750 lightMeter;
-Adafruit_INA219 ina219;
+Adafruit_INA219 ina219_40(0x40);
+Adafruit_INA219 ina219_41(0x41);
+Adafruit_INA219 ina219_44(0x44);
+Adafruit_INA219 ina219_45(0x45);
+Adafruit_INA219* activeIna = nullptr;
 const uint8_t LCD_ADDR = 0x27;
 const uint8_t LCD_COLS = 20;
 const uint8_t LCD_ROWS = 4;
@@ -83,6 +88,7 @@ bool rtcOk = false;
 bool bh1750Ok = false;
 uint8_t bh1750Addr = 0x23;
 bool ina219Ok = false;
+uint8_t ina219Addr = 0x40;
 bool lcdOk = false;
 
 // --- OBJEK SIM7600G-H ---
@@ -182,8 +188,15 @@ struct SensorReading {
   float currentMa;
   float powerW;
   bool inaValid;
+  bool inaReversed;
   bool powerValid;
   uint8_t powerSource;
+  float loadVoltageV;
+  float loadCurrentMa;
+  float loadPowerW;
+  uint8_t loadSource;
+  float netPowerW;
+  float backupRatioPct;
   float espVddV;
   bool espVddValid;
   float simVbatV;
@@ -192,7 +205,7 @@ struct SensorReading {
   uint32_t rtcUnix;
 };
 
-SensorReading latest = {0, 0, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, false, 0.0f, false, 0.0f, 0.0f, 0.0f, false, false, PWR_SRC_NONE, 0.0f, false, 0.0f, false, false, 0};
+SensorReading latest = {};
 
 // Ring buffer for last 30 readings
 const int HISTORY_SIZE = 30;
@@ -382,6 +395,41 @@ bool initBH1750() {
   }
   bh1750Ok = false;
   return false;
+}
+
+bool initINA219() {
+  const uint8_t addrs[4] = {0x40, 0x41, 0x44, 0x45};
+  Adafruit_INA219* devs[4] = {&ina219_40, &ina219_41, &ina219_44, &ina219_45};
+  for (int i = 0; i < 4; i++) {
+    if (checkI2CAddress(addrs[i])) {
+      if (devs[i]->begin(&Wire)) {
+        devs[i]->setCalibration_32V_2A();
+        // Kembalikan clock I2C 50kHz setelah begin() agar bus bersama LCD/RTC/BH1750 tetap stabil
+        Wire.setClock(50000);
+        Wire.setTimeOut(50);
+        activeIna = devs[i];
+        ina219Addr = addrs[i];
+        ina219Ok = true;
+        char hexBuf[8];
+        snprintf(hexBuf, sizeof(hexBuf), "0x%02X", ina219Addr);
+        Serial.println("[I2C] INA219 Solar aktif di alamat " + String(hexBuf) + " (32V/2A)");
+        return true;
+      }
+    }
+  }
+  Wire.setClock(50000);
+  Wire.setTimeOut(50);
+  activeIna = nullptr;
+  ina219Ok = false;
+  return false;
+}
+
+const char* getBackupStatusCode(bool inaOk, float solW, float loadW) {
+  if (!inaOk) return "no_solar";
+  if (loadW <= 0.001f) return (solW > 0.01f) ? "surplus" : "balanced";
+  if (solW >= loadW * 1.05f) return "surplus";
+  if (solW >= loadW * 0.90f) return "balanced";
+  return "deficit";
 }
 
 String getISOTimestamp() {
@@ -1037,7 +1085,7 @@ void applyRemoteCloudConfig(JsonObject remoteCfg) {
 
 // --- BUILD TELEMETRY JSON (Matches /api/iot/sensor-data) ---
 String buildTelemetryPayload(const char* transportName) {
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<1536> doc;
   doc["device_id"] = cfg.deviceId;
   doc["timestamp"] = getISOTimestamp();
   doc["config_version"] = cfg.configVersion;
@@ -1061,7 +1109,18 @@ String buildTelemetryPayload(const char* transportName) {
     doc["sol_current_mA"] = latest.currentMa;
     doc["sol_power_W"] = latest.powerW;
     doc["power_source"] = getPowerSourceName(latest.powerSource);
+    doc["ina_valid"] = latest.inaValid;
+    doc["ina_reversed"] = latest.inaReversed;
+    doc["solar_energy_wh"] = round(totalEnergyWh * 1000.0f) / 1000.0f;
   }
+  doc["load_voltage_V"] = latest.loadVoltageV;
+  doc["load_current_mA"] = latest.loadCurrentMa;
+  doc["load_power_W"] = latest.loadPowerW;
+  doc["load_source"] = getPowerSourceName(latest.loadSource);
+  doc["load_energy_wh"] = round(totalLoadEnergyWh * 1000.0f) / 1000.0f;
+  doc["net_power_W"] = latest.netPowerW;
+  doc["backup_ratio_pct"] = latest.backupRatioPct;
+  doc["backup_status"] = getBackupStatusCode(latest.inaValid, latest.powerW, latest.loadPowerW);
   if (latest.espVddValid) {
     doc["esp_vdd_V"] = latest.espVddV;
   }
@@ -1586,66 +1645,93 @@ void readSensors() {
     }
   }
 
-  // Deteksi ulang INA219 berkala jika baru dipasang ke bus I2C
+  // Deteksi ulang INA219 berkala jika baru dipasang / sempat longgar di bus I2C
   if (!ina219Ok) {
     static unsigned long lastInaRetryMs = 0;
-    if (millis() - lastInaRetryMs >= 15000) {
+    if (millis() - lastInaRetryMs >= 8000) {
       lastInaRetryMs = millis();
-      if (checkI2CAddress(0x40) && ina219.begin()) {
-        ina219Ok = true;
-        Serial.println("[I2C] INA219 terdeteksi otomatis di alamat 0x40");
-      }
+      initINA219();
     }
   }
 
   float espVdd = 0.0f;
   bool espVddOk = readEsp32InternalVdd(espVdd);
 
+  // 1) Selalu hitung konsumsi beban rangkaian (ESP32 + SIM7600 + LCD + Sensor + Relay)
+  float loadV = 3.30f;
+  uint8_t loadSrc = PWR_SRC_ESP32_EST;
+  if (simVbatValid) {
+    loadV = simVbatV;
+    loadSrc = PWR_SRC_ESP32_SIM;
+  } else if (espVddOk) {
+    loadV = espVdd;
+    loadSrc = PWR_SRC_ESP32_EST;
+  }
+  float loadMa = estimateEsp32CurrentMa();
+  float loadW = round(((loadV * loadMa) / 1000.0f) * 100.0f) / 100.0f;
+
+  // 2) Baca daya masuk Solar Panel nyata dari 1 modul INA219 (rata-rata 4 sampel agar stabil)
   float busV = 0.0f, currMa = 0.0f, pwrW = 0.0f;
   bool iOk = false;
+  bool iRev = false;
   bool pOk = false;
   uint8_t pSrc = PWR_SRC_NONE;
 
-  if (ina219Ok) {
-    if (!checkI2CAddress(0x40)) {
+  if (ina219Ok && activeIna != nullptr) {
+    Wire.setClock(50000);
+    if (!checkI2CAddress(ina219Addr)) {
       ina219Ok = false;
+      activeIna = nullptr;
     } else {
-      busV = ina219.getBusVoltage_V();
-      currMa = ina219.getCurrent_mA();
-      if (!isnan(busV) && !isnan(currMa)) {
-        if (busV < 0) busV = 0;
-        if (currMa < 0) currMa = 0;
+      float sumV = 0.0f, sumI = 0.0f;
+      int validSamples = 0;
+      for (int s = 0; s < 4; s++) {
+        float bv = activeIna->getBusVoltage_V();
+        float sv = activeIna->getShuntVoltage_mV();
+        float cm = activeIna->getCurrent_mA();
+        if (!isnan(bv) && !isnan(sv) && !isnan(cm)) {
+          float totalV = bv + (sv / 1000.0f);
+          if (totalV < 0.0f) totalV = 0.0f;
+          sumV += totalV;
+          sumI += cm;
+          validSamples++;
+        }
+        delay(2);
+      }
+      if (validSamples > 0) {
+        busV = sumV / (float)validSamples;
+        float rawCurr = sumI / (float)validSamples;
+        if (fabs(rawCurr) < 1.0f) {
+          rawCurr = 0.0f;
+        } else if (rawCurr < -1.0f) {
+          iRev = true;
+          rawCurr = fabs(rawCurr);
+        }
         busV = round(busV * 100.0f) / 100.0f;
-        currMa = round(currMa * 10.0f) / 10.0f;
+        currMa = round(rawCurr * 10.0f) / 10.0f;
         pwrW = round(((busV * currMa) / 1000.0f) * 100.0f) / 100.0f;
         iOk = true;
         pOk = true;
         pSrc = PWR_SRC_INA219;
       } else {
         ina219Ok = false;
+        activeIna = nullptr;
       }
     }
   }
 
-  // Fallback software-only (tanpa sensor arus eksternal):
-  // Prioritaskan tegangan VBAT SIM7600 (AT+CBC) bila aktif, jika tidak gunakan rel internal 3.3V ESP32
+  // Fallback jika INA219 terlepas: tetap laporkan daya rangkaian pada field utama agar kompatibel
   if (!iOk) {
-    if (simVbatValid) {
-      busV = simVbatV;
-      pSrc = PWR_SRC_ESP32_SIM;
-      pOk = true;
-    } else if (espVddOk) {
-      busV = espVdd;
-      pSrc = PWR_SRC_ESP32_EST;
-      pOk = true;
-    } else {
-      busV = 3.30f;
-      pSrc = PWR_SRC_ESP32_EST;
-      pOk = true;
-    }
-    currMa = estimateEsp32CurrentMa();
-    pwrW = round(((busV * currMa) / 1000.0f) * 100.0f) / 100.0f;
+    busV = loadV;
+    currMa = loadMa;
+    pwrW = loadW;
+    pSrc = loadSrc;
+    pOk = true;
   }
+
+  // 3) Bandingkan Daya Solar (INA219) terhadap Daya Beban Rangkaian
+  float netW = iOk ? round((pwrW - loadW) * 100.0f) / 100.0f : 0.0f;
+  float ratioPct = (iOk && loadW > 0.001f) ? round((pwrW / loadW) * 1000.0f) / 10.0f : 0.0f;
 
   uint32_t unixTs = 0;
   time_t rawUtc = time(nullptr);
@@ -1655,13 +1741,18 @@ void readSensors() {
     unixTs = rtc.now().unixtime();
   }
 
-  // Akumulasi energi (Wh) metode trapesium dari pembacaan daya sebelumnya (maks celah 60 dtk)
+  // Akumulasi energi (Wh) metode trapesium untuk Solar & Beban Rangkaian (maks celah 60 dtk)
   unsigned long nowEnergyMs = millis();
   if (pOk && lastEnergyMs > 0) {
     unsigned long dtMs = nowEnergyMs - lastEnergyMs;
     if (dtMs > 0 && dtMs <= 60000UL) {
-      float prevW = latest.powerValid ? latest.powerW : pwrW;
-      totalEnergyWh += ((prevW + pwrW) * 0.5f) * ((float)dtMs / 3600000.0f);
+      float dtH = (float)dtMs / 3600000.0f;
+      if (iOk) {
+        float prevSolW = latest.inaValid ? latest.powerW : pwrW;
+        totalEnergyWh += ((prevSolW + pwrW) * 0.5f) * dtH;
+      }
+      float prevLoadW = (latest.loadPowerW > 0.0f) ? latest.loadPowerW : loadW;
+      totalLoadEnergyWh += ((prevLoadW + loadW) * 0.5f) * dtH;
     }
   }
   if (pOk) lastEnergyMs = nowEnergyMs;
@@ -1696,8 +1787,15 @@ void readSensors() {
   latest.currentMa = currMa;
   latest.powerW = pwrW;
   latest.inaValid = iOk;
+  latest.inaReversed = iRev;
   latest.powerValid = pOk;
   latest.powerSource = pSrc;
+  latest.loadVoltageV = loadV;
+  latest.loadCurrentMa = loadMa;
+  latest.loadPowerW = loadW;
+  latest.loadSource = loadSrc;
+  latest.netPowerW = netW;
+  latest.backupRatioPct = ratioPct;
   latest.espVddV = espVdd;
   latest.espVddValid = espVddOk;
   latest.simVbatV = simVbatV;
@@ -1722,6 +1820,12 @@ void readSensors() {
   Serial.print(busV, 2); Serial.print("V @ "); Serial.print(iOk ? "" : "~");
   Serial.print(currMa, 1); Serial.print("mA ("); Serial.print(iOk ? "" : "~");
   Serial.print(pwrW, 2); Serial.print("W)");
+  if (iOk) {
+    Serial.print(" vs Beban ~"); Serial.print(loadW, 2); Serial.print("W (");
+    Serial.print(netW >= 0 ? "+" : ""); Serial.print(netW, 2); Serial.print("W / ");
+    Serial.print(ratioPct, 0); Serial.print("%)");
+    if (iRev) Serial.print(" [VIN+/- TERBALIK]");
+  }
   if (espVddOk) {
     Serial.print(" | ESP_VDD="); Serial.print(espVdd, 2); Serial.print("V (raw:"); Serial.print(lastVdd33Raw); Serial.print(")");
   }
@@ -1892,11 +1996,9 @@ void updateLcdDisplay() {
       snprintf(line2, sizeof(line2), "Server: Gagal (%d)", lastCloudHttpCode);
     }
     if (latest.inaValid) {
-      if (latest.busVoltageV >= 10.0f || latest.powerW >= 10.0f) {
-        snprintf(line3, sizeof(line3), "Daya : %.1fV  %.1fW", latest.busVoltageV, latest.powerW);
-      } else {
-        snprintf(line3, sizeof(line3), "Daya : %.2fV  %.2fW", latest.busVoltageV, latest.powerW);
-      }
+      snprintf(line3, sizeof(line3), "PV:%.1fV %+.1fW %s",
+               latest.busVoltageV, latest.netPowerW,
+               latest.netPowerW >= 0.0f ? "OK" : "DEF");
     } else if (latest.powerValid) {
       if (latest.powerW >= 10.0f) {
         snprintf(line3, sizeof(line3), "Daya : %.2fV ~%.1fW", latest.busVoltageV, latest.powerW);
@@ -1951,8 +2053,8 @@ void fillConfigJson(JsonObject c) {
 
 void handleApiSensorData() {
   sendCorsHeaders();
-  // Buffer 16KB agar seluruh 30 item history + latest + config tidak pernah overflow!
-  DynamicJsonDocument doc(16384);
+  // Buffer 20KB agar seluruh 30 item history + solar/beban + config tidak pernah overflow!
+  DynamicJsonDocument doc(20480);
   doc["success"] = true;
   doc["device_id"] = cfg.deviceId;
   doc["config_version"] = cfg.configVersion;
@@ -1984,7 +2086,10 @@ void handleApiSensorData() {
   doc["rtc_ok"] = rtcOk;
   doc["bh1750_ok"] = bh1750Ok;
   doc["ina219_ok"] = ina219Ok;
+  doc["ina219_addr"] = ina219Addr;
   doc["energy_wh"] = round(totalEnergyWh * 1000.0f) / 1000.0f;
+  doc["solar_energy_wh"] = round(totalEnergyWh * 1000.0f) / 1000.0f;
+  doc["load_energy_wh"] = round(totalLoadEnergyWh * 1000.0f) / 1000.0f;
 
   JsonObject cur = doc.createNestedObject("latest");
   cur["uptime_s"] = latest.uptimeSec;
@@ -2005,8 +2110,16 @@ void handleApiSensorData() {
   cur["sol_current_mA"] = latest.currentMa;
   cur["sol_power_W"] = latest.powerW;
   cur["ina_valid"] = latest.inaValid;
+  cur["ina_reversed"] = latest.inaReversed;
   cur["power_valid"] = latest.powerValid;
   cur["power_source"] = getPowerSourceName(latest.powerSource);
+  cur["load_voltage_V"] = latest.loadVoltageV;
+  cur["load_current_mA"] = latest.loadCurrentMa;
+  cur["load_power_W"] = latest.loadPowerW;
+  cur["load_source"] = getPowerSourceName(latest.loadSource);
+  cur["net_power_W"] = latest.netPowerW;
+  cur["backup_ratio_pct"] = latest.backupRatioPct;
+  cur["backup_status"] = getBackupStatusCode(latest.inaValid, latest.powerW, latest.loadPowerW);
   cur["esp_vdd_V"] = latest.espVddV;
   cur["esp_vdd_valid"] = latest.espVddValid;
   cur["sim_vbat_V"] = latest.simVbatV;
@@ -2036,6 +2149,10 @@ void handleApiSensorData() {
     item["ma"] = historyBuf[idx].currentMa;
     item["w"] = historyBuf[idx].powerW;
     item["pv"] = historyBuf[idx].powerValid;
+    item["iv"] = historyBuf[idx].inaValid;
+    item["lv2"] = historyBuf[idx].loadVoltageV;
+    item["lma"] = historyBuf[idx].loadCurrentMa;
+    item["lw"] = historyBuf[idx].loadPowerW;
   }
 
   if (doc.overflowed()) {
@@ -2755,7 +2872,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
       <div class="meta"><span>0 (Asam)</span><span>7 (Netral)</span><span>14 (Basa)</span></div>
     </div>
 
-    <!-- Solar & Daya Monitoring (sama seperti web online) -->
+    <!-- Solar & Daya Monitoring (Perbandingan Solar INA219 vs Beban Rangkaian) -->
     <div class="sec-h">
       <h2>Solar &amp; Daya Monitoring</h2>
       <div class="row" style="gap:6px">
@@ -2764,32 +2881,53 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
       </div>
     </div>
     <div class="card">
-      <div style="font-size:12px;color:var(--muted);margin-bottom:12px" id="solDesc">Pantau tegangan, arus, daya, dan akumulasi energi unit greenhouse.</div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px" id="solDesc">Perbandingan daya masuk panel surya (INA219) terhadap kebutuhan daya rangkaian.</div>
+
+      <!-- Analisis Backup Solar vs Beban -->
+      <div id="backupBox" class="subcard" style="margin-bottom:12px">
+        <div class="card-h" style="margin-bottom:6px">
+          <strong style="font-size:13px">Status Backup Solar vs Beban Rangkaian</strong>
+          <span id="backupBadge" class="badge b-muted">Menunggu INA219</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap">
+          <div style="font-size:13px;font-weight:700" id="backupSummary">Solar -- W vs Beban -- W</div>
+          <div style="font-size:12px;color:var(--muted)" id="backupEnergy">Energi: Solar -- Wh · Beban -- Wh</div>
+        </div>
+        <div class="track" style="height:9px;margin:8px 0 5px">
+          <div id="barBackup" class="fill" style="width:0%;background:var(--accent)"></div>
+        </div>
+        <div class="meta" style="font-size:11px">
+          <span id="backupNote">Menghitung cakupan solar terhadap kebutuhan rangkaian...</span>
+          <span id="backupRatioTxt">Rasio: --%</span>
+        </div>
+        <div id="inaRevWarn" class="hidden" style="margin-top:6px;font-size:11px;font-weight:600;color:var(--warn)">Catatan: Polaritas kabel VIN+ / VIN- INA219 terbalik (arus ditampilkan absolut).</div>
+      </div>
+
       <div class="grid g4" style="margin-bottom:14px">
         <div class="subcard">
-          <div style="font-size:11px;color:var(--muted)" id="solVTtl">Tegangan</div>
+          <div style="font-size:11px;color:var(--muted)" id="solVTtl">Tegangan Solar (INA219)</div>
           <div class="val" style="font-size:23px;margin-top:6px"><span id="solVVal">--</span> <span style="font-size:13px;color:var(--muted)">V</span></div>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solVNote">--</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solVNote">-- mA</div>
         </div>
         <div class="subcard">
-          <div style="font-size:11px;color:var(--muted)" id="solATtl">Arus</div>
-          <div class="val" style="font-size:23px;margin-top:6px"><span id="solAVal">--</span> <span style="font-size:13px;color:var(--muted)">A</span></div>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solANote">-- mA</div>
-        </div>
-        <div class="subcard">
-          <div style="font-size:11px;color:var(--muted)" id="solWTtl">Daya</div>
+          <div style="font-size:11px;color:var(--muted)" id="solWTtl">Daya Masuk Solar</div>
           <div class="val" style="font-size:23px;margin-top:6px"><span id="solWVal">--</span> <span style="font-size:13px;color:var(--muted)">W</span></div>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solWNote">V &times; I</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solWNote">Energi: -- Wh</div>
         </div>
         <div class="subcard">
-          <div style="font-size:11px;color:var(--muted)">Energi Sesi Ini</div>
-          <div class="val" style="font-size:23px;margin-top:6px"><span id="solEVal">--</span> <span style="font-size:13px;color:var(--muted)" id="solEUnit">Wh</span></div>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solENote">Akumulasi sejak alat aktif</div>
+          <div style="font-size:11px;color:var(--muted)" id="loadWTtl">Daya Beban Rangkaian</div>
+          <div class="val" style="font-size:23px;margin-top:6px"><span id="loadWVal">--</span> <span style="font-size:13px;color:var(--muted)">W</span></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="loadWNote">-- V · -- mA</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:11px;color:var(--muted)">Selisih Daya (Backup)</div>
+          <div class="val" style="font-size:23px;margin-top:6px"><span id="netWVal">--</span> <span style="font-size:13px;color:var(--muted)">W</span></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="netWNote">Solar &minus; Beban</div>
         </div>
       </div>
 
       <div class="card-h" style="margin-bottom:6px">
-        <strong style="font-size:13px" id="solChartTitle">Kurva Daya &amp; Tegangan</strong>
+        <strong style="font-size:13px" id="solChartTitle">Kurva Daya Solar vs Beban</strong>
         <div class="row" style="gap:4px">
           <button id="solBtnW" class="btn sm pri" onclick="setSolChart('w')">Daya</button>
           <button id="solBtnV" class="btn sm" onclick="setSolChart('v')">Tegangan</button>
@@ -2829,8 +2967,8 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
               <th>Suhu</th>
               <th>Lembab</th>
               <th>Cahaya</th>
-              <th>Tegangan</th>
-              <th>Daya</th>
+              <th>Solar (V/W)</th>
+              <th>Beban (W)</th>
             </tr>
           </thead>
           <tbody id="histBody">
@@ -3181,15 +3319,18 @@ function renderMainChart(){
 function renderSolChart(){
   if(solChartMode === 'w'){
     renderSvgChart('chartSol', 'solLegend', [
-      {k:'w', validKey:'pv', c:'#D97706', fill:'#FDE68A', name:'Daya (W)'}
+      {k:'w', validKey:'pv', c:'#D97706', fill:'#FDE68A', name:'Daya Solar (W)'},
+      {k:'lw', validKey:'pv', c:'#B42318', name:'Beban Rangkaian (W)'}
     ], {zeroBase:true});
   } else if(solChartMode === 'v'){
     renderSvgChart('chartSol', 'solLegend', [
-      {k:'v', validKey:'pv', c:'#1F4D2E', fill:'#BBF7D0', name:'Tegangan (V)'}
+      {k:'v', validKey:'pv', c:'#1F4D2E', fill:'#BBF7D0', name:'Tegangan Solar (V)'},
+      {k:'lv2', validKey:'pv', c:'#1D5A8A', name:'Tegangan Rangkaian (V)'}
     ], {zeroBase:true});
   } else {
     renderSvgChart('chartSol', 'solLegend', [
-      {fn:(d)=>d.ma!=null ? Number(d.ma)/1000 : null, validKey:'pv', c:'#1D5A8A', fill:'#BFDBFE', name:'Arus (A)'}
+      {fn:(d)=>d.ma!=null ? Number(d.ma)/1000 : null, validKey:'pv', c:'#D97706', fill:'#FDE68A', name:'Arus Solar (A)'},
+      {fn:(d)=>d.lma!=null ? Number(d.lma)/1000 : null, validKey:'pv', c:'#1D5A8A', name:'Arus Beban (A)'}
     ], {zeroBase:true});
   }
 }
@@ -3216,8 +3357,8 @@ function renderHistTable(){
     <td>${r.dv ? fmt2(r.t)+'&deg;C' : '--'}</td>
     <td>${r.dv ? fmt2(r.h)+'%' : '--'}</td>
     <td>${r.lv ? fmt2(r.lx)+' lx' : '--'}</td>
-    <td>${r.pv ? fmt2(r.v)+' V' : '--'}</td>
-    <td>${r.pv ? fmt2(r.w)+' W' : '--'}</td>
+    <td>${r.pv ? `${fmt2(r.v)}V / ${fmt2(r.w)}W` : '--'}</td>
+    <td>${r.lw != null ? '~'+fmt2(r.lw)+'W' : '--'}</td>
   </tr>`).join('');
 }
 
@@ -3358,54 +3499,103 @@ async function poll(){
     $('valHum').textContent = d.dht_valid ? fmt2(d.humidity_)+'%' : '--';
     $('valLux').textContent = d.lux_valid ? fmt2(d.light_lux)+' lx' : '--';
 
-    // Daya (Operational Panel + Solar & Daya Section)
+    // Daya (Operational Panel + Solar INA219 vs Beban Rangkaian)
     const pValid = !!(d.power_valid || d.ina_valid);
-    const isEst = !d.ina_valid && pValid;
-    const pSrcShort = !pValid ? '--' : (d.ina_valid ? 'INA219' : (d.power_source === 'esp32_sim' ? 'ESP32 + SIM (Est.)' : 'ESP32 3.3V (Est.)'));
-    $('pwrLabel').textContent = 'Daya';
+    const hasIna = !!d.ina_valid;
+    const isEst = !hasIna && pValid;
+    const inaHex = j.ina219_addr ? ('0x' + Number(j.ina219_addr).toString(16).toUpperCase()) : '0x40';
+    const pSrcShort = !pValid ? '--' : (hasIna ? `INA219 (${inaHex})` : (d.power_source === 'esp32_sim' ? 'ESP32 + SIM (Est.)' : 'ESP32 3.3V (Est.)'));
+    $('pwrLabel').textContent = hasIna ? 'Solar (INA219)' : 'Daya';
     $('pwrSrcBadge').textContent = pSrcShort;
-    $('pwrSrcBadge').className = 'badge ' + (d.ina_valid ? 'b-wet' : (pValid ? 'b-warn' : 'b-muted'));
+    $('pwrSrcBadge').className = 'badge ' + (hasIna ? 'b-wet' : (pValid ? 'b-warn' : 'b-muted'));
     $('valVolt').textContent = pValid ? fmt2(d.sol_voltage_V)+' V' : '-- V';
     $('valCurr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_current_mA)+' mA' : '-- mA';
     $('valPwr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_power_W)+' W' : '-- W';
     const vPct = !pValid ? 0 : (
       d.power_source === 'esp32_est' ? Math.min(Math.max(((d.sol_voltage_V - 2.7)/0.7)*100, 5), 100)
       : d.power_source === 'esp32_sim' ? Math.min(Math.max(((d.sol_voltage_V - 3.3)/1.2)*100, 5), 100)
-      : Math.min(Math.max(((d.sol_voltage_V - 3.0)/11.0)*100, 5), 100)
+      : Math.min(Math.max((d.sol_voltage_V / 22.0)*100, 3), 100)
     );
     $('barVolt').style.width = vPct.toFixed(1) + '%';
     const subParts = [];
-    if(d.esp_vdd_valid) subParts.push('VDD ESP32: ' + fmt2(d.esp_vdd_V) + ' V');
-    if(d.sim_vbat_valid) subParts.push('VBAT SIM: ' + fmt2(d.sim_vbat_V) + ' V');
+    if(hasIna && d.load_power_W != null) subParts.push('Beban ~' + fmt2(d.load_power_W) + 'W');
+    if(d.esp_vdd_valid) subParts.push('VDD ' + fmt2(d.esp_vdd_V) + 'V');
+    if(d.sim_vbat_valid) subParts.push('SIM ' + fmt2(d.sim_vbat_V) + 'V');
     $('valVsub').textContent = subParts.join(' · ');
 
-    // Solar & Daya Monitoring section
-    $('solSrcBadge').textContent = pSrcShort;
-    $('solSrcBadge').className = 'badge ' + (d.ina_valid ? 'b-wet' : (pValid ? 'b-warn' : 'b-muted'));
-    $('solLiveBadge').textContent = pValid ? 'Live' : 'Menunggu data';
-    $('solLiveBadge').className = 'badge ' + (pValid ? 'b-ok' : 'b-muted');
-    $('solDesc').textContent = isEst
-      ? ('Tegangan internal ESP32' + (d.sim_vbat_valid ? ' & VBAT SIM7600' : '') + ' dengan estimasi konsumsi daya (tanpa sensor INA219).')
-      : 'Pantau karakteristik keluaran panel surya dan suplai daya (INA219).';
-    $('solVTtl').textContent = isEst ? (d.sim_vbat_valid ? 'Tegangan SIM VBAT' : 'Tegangan ESP32') : 'Tegangan PV';
-    $('solVVal').textContent = pValid ? fmt2(d.sol_voltage_V) : '--';
-    $('solVNote').textContent = isEst ? (subParts.join(' · ') || 'Rel internal 3.3V ESP32') : 'Tegangan keluaran panel';
-    $('solATtl').textContent = isEst ? 'Arus ESP32 (Est.)' : 'Arus PV';
-    $('solAVal').textContent = pValid ? (isEst ? '~' : '') + fmt2(Number(d.sol_current_mA)/1000) : '--';
-    $('solANote').textContent = pValid ? `${isEst?'~':''}${fmt2(d.sol_current_mA)} mA` : '-- mA';
-    $('solWTtl').textContent = isEst ? 'Daya ESP32 (Est.)' : 'Daya PV';
-    $('solWVal').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_power_W) : '--';
-    $('solWNote').textContent = isEst ? 'V × I (estimasi software)' : 'V × I';
-    const eWh = Number(j.energy_wh || 0);
-    if(eWh >= 100){
-      $('solEVal').textContent = fmt2(eWh / 1000);
-      $('solEUnit').textContent = 'kWh';
+    // Solar & Daya Monitoring + Analisis Backup
+    const loadW = d.load_power_W != null ? Number(d.load_power_W) : null;
+    const loadV = d.load_voltage_V != null ? Number(d.load_voltage_V) : null;
+    const loadMa = d.load_current_mA != null ? Number(d.load_current_mA) : null;
+    const solW = hasIna ? Number(d.sol_power_W || 0) : null;
+    const netW = hasIna && d.net_power_W != null ? Number(d.net_power_W) : null;
+    const ratio = hasIna && d.backup_ratio_pct != null ? Number(d.backup_ratio_pct) : null;
+    const solWh = Number(j.solar_energy_wh ?? j.energy_wh ?? 0);
+    const loadWh = Number(j.load_energy_wh ?? 0);
+
+    $('solSrcBadge').textContent = hasIna ? `Solar INA219 (${inaHex}) vs Beban Est.` : pSrcShort;
+    $('solSrcBadge').className = 'badge ' + (hasIna ? 'b-wet' : 'b-warn');
+    $('solLiveBadge').textContent = hasIna ? 'INA219 Aktif' : 'INA219 Belum Terdeteksi';
+    $('solLiveBadge').className = 'badge ' + (hasIna ? 'b-ok' : 'b-warn');
+    $('solDesc').textContent = hasIna
+      ? 'Membandingkan daya masuk Solar Panel (sensor INA219 nyata) terhadap kebutuhan daya rangkaian ESP32.'
+      : 'INA219 belum terdeteksi di bus I2C (SDA=21, SCL=22). Menampilkan estimasi beban rangkaian.';
+
+    const bBadge = $('backupBadge');
+    const barBk = $('barBackup');
+    if(!hasIna){
+      bBadge.textContent = 'INA219 Belum Terdeteksi'; bBadge.className = 'badge b-muted';
+      $('backupSummary').textContent = `Solar -- W  vs  Beban ~${loadW!=null?fmt2(loadW):'--'} W`;
+      $('backupEnergy').textContent = `Energi sesi: Beban ~${fmt2(loadWh)} Wh`;
+      $('backupNote').textContent = 'Pastikan kabel VCC(3.3V), GND, SDA(21), SCL(22) INA219 terpasang.';
+      $('backupRatioTxt').textContent = 'Rasio: --%';
+      barBk.style.width = '0%';
     } else {
-      $('solEVal').textContent = fmt2(eWh);
-      $('solEUnit').textContent = 'Wh';
+      const st = d.backup_status || (netW >= 0 ? 'surplus' : 'deficit');
+      if(st === 'surplus'){
+        bBadge.textContent = 'Mampu Backup (Surplus)'; bBadge.className = 'badge b-ok';
+        barBk.style.background = '#3B7A20';
+        $('backupNote').textContent = 'Daya solar melebihi kebutuhan rangkaian (kelebihan mengisi baterai).';
+      } else if(st === 'balanced'){
+        bBadge.textContent = 'Seimbang (Pas-pasan)'; bBadge.className = 'badge b-warn';
+        barBk.style.background = '#D97706';
+        $('backupNote').textContent = 'Daya solar hampir sama dengan kebutuhan beban rangkaian.';
+      } else {
+        bBadge.textContent = 'Belum Cukup (Defisit)'; bBadge.className = 'badge b-dry';
+        barBk.style.background = '#B42318';
+        $('backupNote').textContent = 'Daya solar kurang dari beban rangkaian, kekurangan ditopang baterai.';
+      }
+      const sign = netW >= 0 ? '+' : '';
+      $('backupSummary').textContent = `Solar ${fmt2(solW)} W  vs  Beban ~${fmt2(loadW)} W (${sign}${fmt2(netW)} W)`;
+      const netWh = solWh - loadWh;
+      $('backupEnergy').textContent = `Energi: Solar ${fmt2(solWh)} Wh · Beban ~${fmt2(loadWh)} Wh (${netWh>=0?'+':''}${fmt2(netWh)} Wh)`;
+      $('backupRatioTxt').textContent = `Cakupan Solar: ${fmt2(ratio)}%`;
+      barBk.style.width = Math.min(Math.max(ratio || 0, 0), 100).toFixed(1) + '%';
     }
-    $('solENote').textContent = `Uptime ${d.uptime_s ?? 0} dtk`;
-    $('solChartTitle').textContent = isEst ? 'Kurva tegangan & daya ESP32' : 'Kurva keluaran panel';
+    $('inaRevWarn').className = d.ina_reversed ? '' : 'hidden';
+
+    $('solVTtl').textContent = hasIna ? 'Tegangan Solar (INA219)' : 'Tegangan Rangkaian';
+    $('solVVal').textContent = pValid ? fmt2(d.sol_voltage_V) : '--';
+    $('solVNote').textContent = pValid ? `Arus: ${isEst?'~':''}${fmt2(d.sol_current_mA)} mA (${fmt2(Number(d.sol_current_mA)/1000)} A)` : '-- mA';
+
+    $('solWTtl').textContent = hasIna ? 'Daya Masuk Solar' : 'Daya Solar (Menunggu)';
+    $('solWVal').textContent = hasIna ? fmt2(solW) : '--';
+    $('solWNote').textContent = hasIna ? `Energi masuk: ${fmt2(solWh)} Wh` : 'Pasang INA219 di jalur + solar';
+
+    $('loadWTtl').textContent = 'Daya Beban Rangkaian';
+    $('loadWVal').textContent = loadW != null ? '~' + fmt2(loadW) : '--';
+    $('loadWNote').textContent = loadV != null ? `${fmt2(loadV)} V · ~${fmt2(loadMa)} mA · ${fmt2(loadWh)} Wh` : '--';
+
+    if(hasIna && netW != null){
+      $('netWVal').textContent = (netW >= 0 ? '+' : '') + fmt2(netW);
+      $('netWVal').style.color = netW >= 0 ? 'var(--accent)' : 'var(--danger)';
+      $('netWNote').textContent = `Rasio ${fmt2(ratio)}% · ${netW >= 0 ? 'Surplus' : 'Defisit'}`;
+    } else {
+      $('netWVal').textContent = '--';
+      $('netWVal').style.color = 'var(--fg)';
+      $('netWNote').textContent = 'Solar − Beban';
+    }
+    $('solChartTitle').textContent = 'Kurva Daya Solar vs Beban Rangkaian';
 
     // Relay & Pump Mode
     const rb = $('rlyBadge');
@@ -3738,8 +3928,9 @@ void setup() {
     Serial.println("[I2C] BH1750 tidak terdeteksi di 0x23 maupun 0x5C (cek VCC 3.3V, GND, SDA=21, SCL=22).");
   }
 
-  ina219Ok = ina219.begin();
-  if (!ina219Ok) Serial.println("[I2C] INA219 tidak terdeteksi.");
+  if (!initINA219()) {
+    Serial.println("[I2C] INA219 tidak terdeteksi di 0x40/0x41/0x44/0x45 (cek VCC 3.3V, GND, SDA=21, SCL=22).");
+  }
 
   initLcdDisplay();
   if (lcdOk) {

@@ -67,6 +67,17 @@ interface SensorRecord {
   sol_current_mA?: number;
   sol_power_W?: number;
   power_source?: string;
+  ina_valid?: boolean;
+  ina_reversed?: boolean;
+  solar_energy_wh?: number;
+  load_voltage_V?: number;
+  load_current_mA?: number;
+  load_power_W?: number;
+  load_source?: string;
+  load_energy_wh?: number;
+  net_power_W?: number;
+  backup_ratio_pct?: number;
+  backup_status?: string;
   esp_vdd_V?: number;
   sim_vbat_V?: number;
   relay_on?: boolean;
@@ -580,21 +591,52 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
         pvVoltage: r.sol_voltage_V != null ? round2(r.sol_voltage_V) : undefined,
         pvCurrent: r.sol_current_mA != null ? round2(r.sol_current_mA / 1000) : undefined,
         pvPower: solarPowerOf(r),
+        loadVoltage: r.load_voltage_V != null ? round2(r.load_voltage_V) : undefined,
+        loadCurrent: r.load_current_mA != null ? round2(r.load_current_mA / 1000) : undefined,
+        loadPower: r.load_power_W != null ? round2(r.load_power_W) : undefined,
       };
     });
 
-  // --- Solar & ESP32 Power Monitoring (INA219 atau fallback internal ESP32 + SIM7600) ---
+  // --- Solar (INA219) vs Beban Rangkaian Monitoring ---
   const pvVoltage = latest?.sol_voltage_V;
   const pvCurrentA = latest?.sol_current_mA != null ? latest.sol_current_mA / 1000 : undefined;
   const pvPower = solarPowerOf(latest);
   const powerSource = latest?.power_source;
-  const isEspPowerEst = powerSource === 'esp32_est' || powerSource === 'esp32_sim';
-  const powerSourceLabel =
-    powerSource === 'esp32_sim'
-      ? 'ESP32 + SIM VBAT (Est.)'
-      : powerSource === 'esp32_est'
-      ? 'ESP32 3.3V (Est.)'
-      : 'INA219';
+  const hasInaSolar = latest?.ina_valid === true || powerSource === 'ina219';
+  const isEspPowerEst = !hasInaSolar && (powerSource === 'esp32_est' || powerSource === 'esp32_sim');
+  const loadVoltage = latest?.load_voltage_V;
+  const loadCurrentMa = latest?.load_current_mA;
+  const loadPower = latest?.load_power_W != null ? round2(latest.load_power_W) : undefined;
+  const netPower =
+    hasInaSolar && latest?.net_power_W != null
+      ? round2(latest.net_power_W)
+      : hasInaSolar && pvPower != null && loadPower != null
+      ? round2(pvPower - loadPower)
+      : undefined;
+  const backupRatio =
+    hasInaSolar && latest?.backup_ratio_pct != null
+      ? round2(latest.backup_ratio_pct)
+      : hasInaSolar && pvPower != null && loadPower != null && loadPower > 0.001
+      ? round2((pvPower / loadPower) * 100)
+      : undefined;
+  const backupStatus =
+    !hasInaSolar
+      ? 'no_solar'
+      : latest?.backup_status ||
+        (netPower != null && loadPower != null
+          ? pvPower != null && pvPower >= loadPower * 1.05
+            ? 'surplus'
+            : pvPower != null && pvPower >= loadPower * 0.9
+            ? 'balanced'
+            : 'deficit'
+          : 'no_solar');
+  const powerSourceLabel = hasInaSolar
+    ? 'Solar INA219 vs Beban Est.'
+    : powerSource === 'esp32_sim'
+    ? 'ESP32 + SIM VBAT (Est.)'
+    : powerSource === 'esp32_est'
+    ? 'ESP32 3.3V (Est.)'
+    : 'INA219';
   const solarLive = isOnline && pvVoltage != null;
 
   // Energi hari ini: integrasi trapesium daya (W) terhadap waktu dari data hari ini yang termuat.
@@ -1208,29 +1250,31 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
             </div>
           </section>
 
-          {/* Solar & Daya Monitoring (Panel Surya INA219 / Fallback Internal ESP32) */}
+          {/* Solar & Daya Monitoring (Perbandingan Solar INA219 vs Beban Rangkaian) */}
           <section className="rounded-xl bg-white border border-gray-200 shadow p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-gray-800 flex items-center gap-2">
                   <Sun className="w-4 h-4 text-amber-500" strokeWidth={2} />
-                  Solar & Daya Monitoring
+                  Solar &amp; Daya Monitoring
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  {isEspPowerEst
-                    ? `Tegangan internal ESP32${
+                  {hasInaSolar
+                    ? 'Perbandingan daya masuk panel surya (INA219) terhadap kebutuhan daya rangkaian ESP32.'
+                    : isEspPowerEst
+                    ? `INA219 belum terdeteksi — menampilkan estimasi daya rangkaian ESP32${
                         latest?.sim_vbat_V != null ? ' & VBAT SIM7600' : ''
-                      } dengan estimasi konsumsi daya (tanpa sensor INA219).`
-                    : 'Pantau karakteristik keluaran panel surya dan suplai daya.'}
+                      }.`
+                    : 'Pantau karakteristik keluaran panel surya dan kecukupan backup daya rangkaian.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {pvVoltage != null && (
                   <span
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold ${
-                      isEspPowerEst
-                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                        : 'bg-blue-50 text-blue-700 border border-blue-200'
+                      hasInaSolar
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                        : 'bg-amber-50 text-amber-700 border border-amber-200'
                     }`}
                   >
                     {powerSourceLabel}
@@ -1259,18 +1303,114 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               </div>
             </div>
 
+            {/* Banner Analisis Backup Solar vs Beban Rangkaian */}
+            {latest && (
+              <div className="rounded-xl bg-gray-50 border border-gray-200 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-gray-800">
+                    Status Backup Solar vs Beban Rangkaian
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold ${
+                      backupStatus === 'surplus'
+                        ? 'bg-green-50 text-green-700 border border-green-200'
+                        : backupStatus === 'balanced'
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : backupStatus === 'deficit'
+                        ? 'bg-red-50 text-red-600 border border-red-200'
+                        : 'bg-gray-100 text-gray-500'
+                    }`}
+                  >
+                    {backupStatus === 'surplus'
+                      ? 'Mampu Backup (Surplus)'
+                      : backupStatus === 'balanced'
+                      ? 'Seimbang (Pas-pasan)'
+                      : backupStatus === 'deficit'
+                      ? 'Belum Cukup (Defisit)'
+                      : 'INA219 Belum Terdeteksi'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                  <span className="font-semibold text-gray-800 tabular-nums">
+                    {hasInaSolar
+                      ? `Solar ${fmtNum(pvPower)} W  vs  Beban ~${fmtNum(loadPower)} W${
+                          netPower != null
+                            ? ` (${netPower >= 0 ? '+' : ''}${fmtNum(netPower)} W)`
+                            : ''
+                        }`
+                      : `Solar -- W  vs  Beban ~${fmtNum(loadPower ?? pvPower)} W`}
+                  </span>
+                  <span className="text-gray-500 tabular-nums">
+                    {hasInaSolar && backupRatio != null
+                      ? `Cakupan Solar: ${fmtNum(backupRatio)}%`
+                      : 'Cakupan Solar: --%'}
+                  </span>
+                </div>
+
+                <div className="h-2.5 rounded-md bg-gray-200 overflow-hidden">
+                  <div
+                    className={`h-full rounded-md transition-all duration-300 ${
+                      backupStatus === 'surplus'
+                        ? 'bg-green-600'
+                        : backupStatus === 'balanced'
+                        ? 'bg-amber-500'
+                        : backupStatus === 'deficit'
+                        ? 'bg-red-500'
+                        : 'bg-gray-400'
+                    }`}
+                    style={{
+                      width: `${
+                        hasInaSolar && backupRatio != null
+                          ? Math.min(Math.max(backupRatio, 0), 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500 tabular-nums">
+                  <span>
+                    {backupStatus === 'surplus'
+                      ? 'Daya solar melebihi kebutuhan rangkaian (kelebihan mengisi baterai).'
+                      : backupStatus === 'balanced'
+                      ? 'Daya solar hampir sama dengan kebutuhan beban rangkaian.'
+                      : backupStatus === 'deficit'
+                      ? 'Daya solar kurang dari beban rangkaian, kekurangan ditopang baterai.'
+                      : 'Pastikan sensor INA219 terhubung di SDA=21, SCL=22 (alamat 0x40).'}
+                  </span>
+                  {(latest.solar_energy_wh != null || latest.load_energy_wh != null) && (
+                    <span>
+                      Energi sesi: Solar {fmtNum(latest.solar_energy_wh ?? 0)} Wh &middot; Beban ~
+                      {fmtNum(latest.load_energy_wh ?? 0)} Wh
+                    </span>
+                  )}
+                </div>
+
+                {latest.ina_reversed && (
+                  <div className="text-[11px] font-semibold text-amber-700">
+                    Catatan: Polaritas kabel VIN+ / VIN- INA219 terbalik (arus ditampilkan absolut).
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               {[
                 {
                   key: 'v',
-                  title: isEspPowerEst
+                  title: hasInaSolar
+                    ? 'Tegangan Solar (INA219)'
+                    : isEspPowerEst
                     ? latest?.sim_vbat_V != null
                       ? 'Tegangan SIM VBAT'
                       : 'Tegangan ESP32'
                     : 'Tegangan PV',
                   unit: 'V',
                   value: fmtNum(pvVoltage),
-                  note: isEspPowerEst
+                  note: hasInaSolar
+                    ? `Arus Solar: ${fmtNum(latest?.sol_current_mA)} mA (${fmtNum(pvCurrentA)} A)`
+                    : isEspPowerEst
                     ? latest?.sim_vbat_V != null
                       ? latest?.esp_vdd_V != null
                         ? `Suplai SIM7600 • VDD ESP ${fmtNum(latest.esp_vdd_V)} V`
@@ -1280,36 +1420,59 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                   icon: Gauge,
                 },
                 {
-                  key: 'a',
-                  title: isEspPowerEst ? 'Arus ESP32 (Est.)' : 'Arus PV',
-                  unit: 'A',
-                  value: pvCurrentA != null ? `${isEspPowerEst ? '~' : ''}${fmtNum(pvCurrentA)}` : '--',
-                  note: isEspPowerEst
-                    ? latest?.sol_current_mA != null
-                      ? `~${fmtNum(latest.sol_current_mA)} mA (estimasi beban aktif)`
-                      : 'Estimasi arus beban aktif ESP32'
-                    : 'Arus keluaran panel',
-                  icon: Activity,
-                },
-                {
                   key: 'w',
-                  title: isEspPowerEst ? 'Daya ESP32 (Est.)' : 'Daya PV',
+                  title: hasInaSolar ? 'Daya Masuk Solar' : isEspPowerEst ? 'Daya ESP32 (Est.)' : 'Daya PV',
                   unit: 'W',
                   value: pvPower != null ? `${isEspPowerEst ? '~' : ''}${fmtNum(pvPower)}` : '--',
-                  note: isEspPowerEst ? 'V × I (estimasi software)' : 'V × I',
+                  note: hasInaSolar
+                    ? `Energi hari ini: ${
+                        solarToday.samples >= 2
+                          ? solarToday.kwh >= 0.1
+                            ? `${fmtNum(solarToday.kwh)} kWh`
+                            : `${fmtNum(solarToday.wh)} Wh`
+                          : `${fmtNum(latest?.solar_energy_wh ?? 0)} Wh`
+                      }`
+                    : isEspPowerEst
+                    ? 'V × I (estimasi software)'
+                    : 'V × I',
                   icon: Zap,
                 },
                 {
-                  key: 'e',
-                  title: 'Energi hari ini',
-                  unit: solarToday.kwh >= 0.1 ? 'kWh' : 'Wh',
+                  key: 'load',
+                  title: 'Daya Beban Rangkaian',
+                  unit: 'W',
                   value:
-                    solarToday.samples < 2
-                      ? '--'
-                      : solarToday.kwh >= 0.1
-                      ? fmtNum(solarToday.kwh)
-                      : fmtNum(solarToday.wh),
-                  note: `Estimasi dari ${solarToday.samples} data hari ini`,
+                    loadPower != null
+                      ? `~${fmtNum(loadPower)}`
+                      : isEspPowerEst && pvPower != null
+                      ? `~${fmtNum(pvPower)}`
+                      : '--',
+                  note:
+                    loadVoltage != null && loadCurrentMa != null
+                      ? `${fmtNum(loadVoltage)} V • ~${fmtNum(loadCurrentMa)} mA`
+                      : latest?.sol_current_mA != null && isEspPowerEst
+                      ? `~${fmtNum(latest.sol_current_mA)} mA (beban aktif)`
+                      : 'Estimasi konsumsi rangkaian',
+                  icon: Activity,
+                },
+                {
+                  key: 'net',
+                  title: hasInaSolar ? 'Selisih Daya (Backup)' : 'Energi hari ini',
+                  unit: hasInaSolar ? 'W' : solarToday.kwh >= 0.1 ? 'kWh' : 'Wh',
+                  value: hasInaSolar
+                    ? netPower != null
+                      ? `${netPower >= 0 ? '+' : ''}${fmtNum(netPower)}`
+                      : '--'
+                    : solarToday.samples < 2
+                    ? '--'
+                    : solarToday.kwh >= 0.1
+                    ? fmtNum(solarToday.kwh)
+                    : fmtNum(solarToday.wh),
+                  note: hasInaSolar
+                    ? backupRatio != null
+                      ? `Rasio ${fmtNum(backupRatio)}% • ${netPower != null && netPower >= 0 ? 'Surplus' : 'Defisit'}`
+                      : 'Solar − Beban'
+                    : `Estimasi dari ${solarToday.samples} data hari ini`,
                   icon: BatteryCharging,
                 },
               ].map((c) => {
@@ -1340,7 +1503,11 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-gray-800">
-                  {isEspPowerEst ? 'Kurva tegangan & daya ESP32' : 'Kurva keluaran panel'}
+                  {hasInaSolar
+                    ? 'Kurva Daya Solar vs Beban Rangkaian'
+                    : isEspPowerEst
+                    ? 'Kurva tegangan & daya ESP32'
+                    : 'Kurva keluaran panel'}
                 </h3>
                 <div className="inline-flex p-1 rounded-lg bg-gray-50 border border-gray-100">
                   {(
@@ -1402,16 +1569,39 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                         }
                         name={
                           solarChartTab === 'power'
-                            ? 'Daya (W)'
+                            ? 'Daya Solar (W)'
                             : solarChartTab === 'voltage'
-                            ? 'Tegangan (V)'
-                            : 'Arus (A)'
+                            ? 'Tegangan Solar (V)'
+                            : 'Arus Solar (A)'
                         }
                         stroke="#f59e0b"
                         fill="#fde68a"
                         fillOpacity={0.55}
                         strokeWidth={2}
                       />
+                      {chartData.some((d) => d.loadPower != null) && (
+                        <Area
+                          type="monotone"
+                          dataKey={
+                            solarChartTab === 'power'
+                              ? 'loadPower'
+                              : solarChartTab === 'voltage'
+                              ? 'loadVoltage'
+                              : 'loadCurrent'
+                          }
+                          name={
+                            solarChartTab === 'power'
+                              ? 'Beban Rangkaian (W)'
+                              : solarChartTab === 'voltage'
+                              ? 'Tegangan Rangkaian (V)'
+                              : 'Arus Beban (A)'
+                          }
+                          stroke="#dc2626"
+                          fill="none"
+                          strokeWidth={2}
+                          strokeDasharray="4 4"
+                        />
+                      )}
                     </AreaChart>
                   </ResponsiveContainer>
                 </div>
