@@ -24,6 +24,8 @@ export interface CloudGreenhouseConfig {
   soil_wet_max: number;
   temp_max: number;
   humidity_max: number;
+  /** Tarif dasar listrik PLN dalam Rp/kWh (default R-1 1300/2200 VA: 1444.7) */
+  pln_tariff_idr?: number;
   label_1: string;
   label_2: string;
   label_3: string;
@@ -56,6 +58,7 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
     soil_wet_max: 75,
     temp_max: 35,
     humidity_max: 85,
+    pln_tariff_idr: 1444.7,
     label_1: 'Soil Sensor 1 (Pin 32)',
     label_2: 'Soil Sensor 2 (Pin 33)',
     label_3: 'Soil Sensor 3 (Pin 34)',
@@ -129,6 +132,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         soil_wet_max: clamp(b.soil_wet_max, 0, 100, current.soil_wet_max),
         temp_max: clamp(b.temp_max, 0, 80, current.temp_max),
         humidity_max: clamp(b.humidity_max, 0, 100, current.humidity_max),
+        pln_tariff_idr: Math.round(clamp(b.pln_tariff_idr, 100, 10000, current.pln_tariff_idr ?? 1444.7) * 100) / 100,
         label_1: typeof b.label_1 === 'string' && b.label_1.trim() ? b.label_1.trim() : current.label_1,
         label_2: typeof b.label_2 === 'string' && b.label_2.trim() ? b.label_2.trim() : current.label_2,
         label_3: typeof b.label_3 === 'string' && b.label_3.trim() ? b.label_3.trim() : current.label_3,
