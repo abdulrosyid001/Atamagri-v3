@@ -68,6 +68,9 @@ DHT dht18(DHTPIN_PRIMARY, DHTTYPE);
 DHT dht4(DHTPIN_ALT, DHTTYPE);
 int activeDhtPin = DHTPIN_PRIMARY;
 int dhtFailStreak = 0;
+int bhFailStreak = 0;
+float totalEnergyWh = 0.0f;
+unsigned long lastEnergyMs = 0;
 RTC_DS3231 rtc;
 BH1750 lightMeter;
 Adafruit_INA219 ina219;
@@ -421,6 +424,17 @@ String getISOTimestamp() {
 }
 
 String getFormattedClock() {
+  time_t rawUtc = time(nullptr);
+  if (rawUtc > 1600000000) {
+    time_t wibTime = rawUtc + (7 * 3600);
+    struct tm wibTm;
+    gmtime_r(&wibTime, &wibTm);
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%02d/%02d/%04d %02d:%02d:%02d",
+             wibTm.tm_mday, wibTm.tm_mon + 1, wibTm.tm_year + 1900,
+             wibTm.tm_hour, wibTm.tm_min, wibTm.tm_sec);
+    return String(buf);
+  }
   if (rtcOk) {
     // Tampilkan WIB (UTC+7) pada LCD & Serial, sementara RTC tetap menyimpan UTC untuk ISO timestamp
     DateTime now = rtc.now() + TimeSpan(0, 7, 0, 0);
@@ -1531,7 +1545,14 @@ void readSensors() {
   }
 
   if (!dOk) {
-    t = 0; h = 0;
+    if (latest.dhtValid && dhtFailStreak <= 3) {
+      // Tahan pembacaan valid terakhir saat 1-3x glitch DHT22 akibat interrupt WiFi
+      t = latest.tempC;
+      h = latest.humPct;
+      dOk = true;
+    } else {
+      t = 0; h = 0;
+    }
   } else {
     t = round(t * 10.0f) / 10.0f;
     h = round(h * 10.0f) / 10.0f;
@@ -1552,9 +1573,16 @@ void readSensors() {
     if (!isnan(rawLux) && rawLux >= 0.0f) {
       lux = round(rawLux * 10.0f) / 10.0f;
       lOk = true;
+      bhFailStreak = 0;
     } else {
-      // Jika pembacaan gagal (misal kabel sempat longgar), re-init pada siklus berikutnya
-      bh1750Ok = false;
+      bhFailStreak++;
+      if (latest.luxValid && bhFailStreak <= 2) {
+        lux = latest.lux;
+        lOk = true;
+      } else {
+        // Jika pembacaan gagal berulang (misal kabel sempat longgar), re-init pada siklus berikutnya
+        bh1750Ok = false;
+      }
     }
   }
 
@@ -1620,9 +1648,23 @@ void readSensors() {
   }
 
   uint32_t unixTs = 0;
-  if (rtcOk) {
+  time_t rawUtc = time(nullptr);
+  if (rawUtc > 1600000000) {
+    unixTs = (uint32_t)rawUtc;
+  } else if (rtcOk) {
     unixTs = rtc.now().unixtime();
   }
+
+  // Akumulasi energi (Wh) metode trapesium dari pembacaan daya sebelumnya (maks celah 60 dtk)
+  unsigned long nowEnergyMs = millis();
+  if (pOk && lastEnergyMs > 0) {
+    unsigned long dtMs = nowEnergyMs - lastEnergyMs;
+    if (dtMs > 0 && dtMs <= 60000UL) {
+      float prevW = latest.powerValid ? latest.powerW : pwrW;
+      totalEnergyWh += ((prevW + pwrW) * 0.5f) * ((float)dtMs / 3600000.0f);
+    }
+  }
+  if (pOk) lastEnergyMs = nowEnergyMs;
 
   // Kontrol otomatis relay dengan histeresis (jika mode auto aktif)
   if (cfg.relayAuto) {
@@ -1878,6 +1920,7 @@ void sendCorsHeaders() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
   server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.sendHeader("Cache-Control", "no-store");
 }
 
 void fillConfigJson(JsonObject c) {
@@ -1908,14 +1951,21 @@ void fillConfigJson(JsonObject c) {
 
 void handleApiSensorData() {
   sendCorsHeaders();
-  DynamicJsonDocument doc(5120);
+  // Buffer 16KB agar seluruh 30 item history + latest + config tidak pernah overflow!
+  DynamicJsonDocument doc(16384);
   doc["success"] = true;
   doc["device_id"] = cfg.deviceId;
+  doc["config_version"] = cfg.configVersion;
+  doc["pump_mode"] = cfg.pumpMode;
   doc["ap_ssid"] = AP_SSID;
   doc["ap_ip"] = WiFi.softAPIP().toString();
   doc["clients"] = WiFi.softAPgetStationNum();
-  doc["sta_connected"] = (WiFi.status() == WL_CONNECTED);
-  doc["sta_ip"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+  bool staConn = (WiFi.status() == WL_CONNECTED);
+  doc["sta_connected"] = staConn;
+  doc["sta_connecting"] = staConnecting;
+  doc["sta_ssid"] = cfg.staSsid;
+  doc["sta_ip"] = staConn ? WiFi.localIP().toString() : "";
+  doc["sta_rssi"] = staConn ? WiFi.RSSI() : 0;
   doc["sta_diag"] = staDiagMsg;
   doc["sim_ready"] = simModemReady;
   doc["sim_connected"] = simGprsConnected;
@@ -1929,9 +1979,16 @@ void handleApiSensorData() {
   doc["cloud_msg"] = lastCloudMsg;
   doc["cloud_transport"] = lastCloudTransport;
   doc["clock"] = getFormattedClock();
+  doc["timestamp"] = getISOTimestamp();
+  doc["dht_pin"] = activeDhtPin;
+  doc["rtc_ok"] = rtcOk;
+  doc["bh1750_ok"] = bh1750Ok;
+  doc["ina219_ok"] = ina219Ok;
+  doc["energy_wh"] = round(totalEnergyWh * 1000.0f) / 1000.0f;
 
   JsonObject cur = doc.createNestedObject("latest");
   cur["uptime_s"] = latest.uptimeSec;
+  cur["rtc_unix"] = latest.rtcUnix;
   cur["temperature_C"] = latest.tempC;
   cur["humidity_"] = latest.humPct;
   cur["dht_valid"] = latest.dhtValid;
@@ -1956,24 +2013,37 @@ void handleApiSensorData() {
   cur["sim_vbat_valid"] = latest.simVbatValid;
   cur["relay_on"] = latest.relayOn;
 
+  // Isi config SEBELUM history agar config dijamin selalu utuh
+  fillConfigJson(doc.createNestedObject("config"));
+
   JsonArray hist = doc.createNestedArray("history");
   int startIdx = (historyCount == HISTORY_SIZE) ? historyHead : 0;
   for (int i = 0; i < historyCount; i++) {
     int idx = (startIdx + i) % HISTORY_SIZE;
     JsonObject item = hist.createNestedObject();
     item["u"] = historyBuf[idx].uptimeSec;
+    item["ts"] = historyBuf[idx].rtcUnix;
     item["t"] = historyBuf[idx].tempC;
     item["h"] = historyBuf[idx].humPct;
+    item["dv"] = historyBuf[idx].dhtValid;
     item["s1"] = historyBuf[idx].soil1;
     item["s2"] = historyBuf[idx].soil2;
     item["s3"] = historyBuf[idx].soil3;
     item["sa"] = historyBuf[idx].soilAvg;
     item["lx"] = historyBuf[idx].lux;
+    item["lv"] = historyBuf[idx].luxValid;
+    item["v"] = historyBuf[idx].busVoltageV;
+    item["ma"] = historyBuf[idx].currentMa;
+    item["w"] = historyBuf[idx].powerW;
+    item["pv"] = historyBuf[idx].powerValid;
   }
 
-  fillConfigJson(doc.createNestedObject("config"));
+  if (doc.overflowed()) {
+    Serial.println("[API] Peringatan: JSON /api/sensor-data overflow!");
+  }
 
   String out;
+  out.reserve(4096);
   serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
@@ -2187,21 +2257,118 @@ void handleApiFetchNow() {
 
 void handleApiWifiScan() {
   sendCorsHeaders();
+  if (staConnecting) {
+    staConnecting = false;
+    WiFi.disconnect(false);
+    delay(80);
+  }
   int n = WiFi.scanNetworks(false, false);
-  DynamicJsonDocument doc(2048);
-  doc["success"] = true;
+  DynamicJsonDocument doc(3072);
+  doc["success"] = (n >= 0);
   JsonArray arr = doc.createNestedArray("networks");
-  int limit = (n > 12) ? 12 : n;
-  for (int i = 0; i < limit; i++) {
-    JsonObject net = arr.createNestedObject();
-    net["ssid"] = WiFi.SSID(i);
-    net["rssi"] = WiFi.RSSI(i);
-    net["ch"] = WiFi.channel(i);
-    net["open"] = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+  if (n > 0) {
+    // Urutkan berdasarkan sinyal terkuat (RSSI tertinggi) & hilangkan duplikat SSID
+    int indices[32];
+    int count = (n > 32) ? 32 : n;
+    for (int i = 0; i < count; i++) indices[i] = i;
+    for (int i = 0; i < count - 1; i++) {
+      for (int j = i + 1; j < count; j++) {
+        if (WiFi.RSSI(indices[j]) > WiFi.RSSI(indices[i])) {
+          int tmp = indices[i];
+          indices[i] = indices[j];
+          indices[j] = tmp;
+        }
+      }
+    }
+    String seen[15];
+    int added = 0;
+    for (int i = 0; i < count && added < 15; i++) {
+      int idx = indices[i];
+      String s = WiFi.SSID(idx);
+      s.trim();
+      if (s.length() == 0) continue;
+      bool dup = false;
+      for (int k = 0; k < added; k++) {
+        if (seen[k] == s) { dup = true; break; }
+      }
+      if (dup) continue;
+      seen[added++] = s;
+      JsonObject net = arr.createNestedObject();
+      net["ssid"] = s;
+      net["rssi"] = WiFi.RSSI(idx);
+      net["ch"] = WiFi.channel(idx);
+      net["open"] = (WiFi.encryptionType(idx) == WIFI_AUTH_OPEN);
+    }
   }
   WiFi.scanDelete();
   String out;
   serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiWifiConnect() {
+  sendCorsHeaders();
+  String ssid = cfg.staSsid;
+  String pass = cfg.staPass;
+
+  if (server.hasArg("plain") && server.arg("plain").length() > 0) {
+    StaticJsonDocument<512> doc;
+    if (deserializeJson(doc, server.arg("plain"))) {
+      server.send(400, "application/json", "{\"success\":false,\"message\":\"JSON tidak valid\"}");
+      return;
+    }
+    if (doc.containsKey("ssid")) {
+      ssid = doc["ssid"].as<String>();
+      ssid.trim();
+    }
+    if (doc.containsKey("pass")) {
+      pass = doc["pass"].as<String>();
+    }
+  }
+
+  if (ssid.length() == 0) {
+    server.send(400, "application/json", "{\"success\":false,\"message\":\"Nama WiFi (SSID) belum diisi\"}");
+    return;
+  }
+
+  cfg.staSsid = ssid;
+  cfg.staPass = pass;
+  if (cfg.netMode == "sim") {
+    // Otomatis alihkan ke mode auto agar WiFi STA diizinkan menyambung
+    cfg.netMode = "auto";
+  }
+  saveConfig();
+  connectStaWiFi();
+
+  StaticJsonDocument<512> resp;
+  resp["success"] = true;
+  resp["sta_connecting"] = staConnecting;
+  resp["sta_connected"] = (WiFi.status() == WL_CONNECTED);
+  resp["sta_ssid"] = cfg.staSsid;
+  resp["sta_ip"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "";
+  resp["sta_diag"] = staDiagMsg;
+  resp["net_mode"] = cfg.netMode;
+  resp["message"] = "Menghubungkan ke " + cfg.staSsid + "...";
+  String out;
+  serializeJson(resp, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiWifiDisconnect() {
+  sendCorsHeaders();
+  staConnecting = false;
+  WiFi.disconnect(false);
+  staDiagMsg = "Diputuskan oleh pengguna";
+  Serial.println("[STA] WiFi diputuskan oleh pengguna lewat web lokal.");
+
+  StaticJsonDocument<256> resp;
+  resp["success"] = true;
+  resp["sta_connected"] = false;
+  resp["sta_connecting"] = false;
+  resp["sta_diag"] = staDiagMsg;
+  resp["message"] = "Koneksi WiFi diputuskan";
+  String out;
+  serializeJson(resp, out);
   server.send(200, "application/json", out);
 }
 
@@ -2236,9 +2403,9 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
   }
   *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
   body{background:var(--bg);color:var(--fg);padding-bottom:36px;font-variant-numeric:tabular-nums}
-  h1,h2{font-family:Georgia,'Times New Roman',serif;font-weight:700;color:var(--fg)}
+  h1,h2,h3{font-family:Georgia,'Times New Roman',serif;font-weight:700;color:var(--fg)}
   header{background:rgba(244,241,231,.96);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
-  .wrap{max-width:1040px;margin:0 auto;padding:14px 16px}
+  .wrap{max-width:1080px;margin:0 auto;padding:14px 16px}
   .hdr{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
   .brand{display:flex;align-items:center;gap:10px}
   .logo{width:38px;height:38px;border-radius:10px;background:var(--brand);display:grid;place-items:center;flex-shrink:0}
@@ -2247,16 +2414,18 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
   .tab{border:none;background:transparent;color:var(--muted);min-height:40px;padding:0 16px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
   .tab.on{background:#fff;color:var(--fg)}
   .btn{border:1px solid var(--border);background:#fff;color:var(--fg);min-height:42px;padding:0 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+  .btn:disabled{opacity:.55;cursor:not-allowed}
   .btn.pri{background:var(--brand);border-color:var(--brand);color:#fff}
   .btn.dan{background:#FDECEB;border-color:#F5C2BE;color:var(--danger)}
-  .btn.sm{min-height:36px;padding:0 11px;font-size:12px}
+  .btn.sm{min-height:34px;padding:0 11px;font-size:12px}
   .btn:focus-visible,.tab:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
   .grid{display:grid;gap:14px}
-  .hero-g{grid-template-columns:1.35fr 1fr}
+  .hero-g{grid-template-columns:1.3fr 1fr}
+  .g5{grid-template-columns:repeat(auto-fit,minmax(185px,1fr))}
   .g3{grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
   .g2{grid-template-columns:repeat(auto-fit,minmax(270px,1fr))}
-  .g4{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
-  @media(max-width:780px){.hero-g{grid-template-columns:1fr}}
+  .g4{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+  @media(max-width:820px){.hero-g{grid-template-columns:1fr}}
   .hero{background:linear-gradient(125deg,#173822 0%,#1F4D2E 65%,#2D633A 100%);color:#fff;border-radius:16px;padding:18px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;border:1px solid #2A5638}
   .hero-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
   .hero-body{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
@@ -2270,34 +2439,50 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
   .mini-k{font-size:11px;color:#D8E5D3;display:flex;align-items:center;gap:4px}
   .mini-v{font-size:18px;font-weight:700;margin-top:4px}
   .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px}
-  .card-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+  .subcard{background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:12px}
+  .card-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
   .sec-h{display:flex;justify-content:space-between;align-items:center;margin:20px 0 10px;gap:8px;flex-wrap:wrap}
   .sec-h h2{font-size:15px;display:flex;align-items:center;gap:7px}
-  .val{font-size:28px;font-weight:700;line-height:1.1}
-  .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;padding:4px 8px;border-radius:7px}
+  .val{font-size:26px;font-weight:700;line-height:1.1}
+  .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;padding:4px 8px;border-radius:7px;white-space:nowrap}
   .b-ok{background:#E8F3E5;color:#2E6F24}
   .b-dry{background:#FDECEB;color:var(--danger)}
   .b-wet{background:#E7F2FA;color:var(--water)}
   .b-warn{background:#FEF4DE;color:var(--warn)}
   .b-muted{background:var(--sub);color:var(--muted)}
-  .track{position:relative;height:11px;background:var(--sub);border-radius:6px;overflow:hidden;margin:10px 0 6px}
+  .track{position:relative;height:10px;background:var(--sub);border-radius:6px;overflow:hidden;margin:10px 0 6px}
   .band{position:absolute;top:0;bottom:0;background:rgba(59,122,32,.18);border-left:1px solid rgba(59,122,32,.45);border-right:1px solid rgba(59,122,32,.45)}
   .fill{position:relative;height:100%;border-radius:6px;transition:width .25s ease-out}
-  .meta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
-  .op-row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--sub);gap:8px}
+  .meta{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);gap:6px;flex-wrap:wrap}
+  .op-row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--sub);gap:8px;flex-wrap:wrap}
   .op-row:last-child{border-bottom:none;padding-bottom:0}
   .bars{display:inline-flex;align-items:flex-end;gap:2.5px;height:14px}
   .bars span{width:3.5px;border-radius:1px;background:#D5D0C3}
   .bars span.on{background:var(--accent)}
   .field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
   .field label{font-size:12px;font-weight:600;color:var(--muted)}
-  .field input,.field select{height:42px;padding:0 11px;border:1px solid var(--border);border-radius:10px;font-size:13px;width:100%;background:var(--bg);color:var(--fg)}
+  .field input,.field select{height:40px;padding:0 11px;border:1px solid var(--border);border-radius:10px;font-size:13px;width:100%;background:var(--bg);color:var(--fg)}
   .field input:focus,.field select:focus{background:#fff}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .toast{padding:11px 14px;border-radius:12px;margin-bottom:12px;font-size:13px;font-weight:600;display:none}
   .toast.ok{background:#E8F3E5;border:1px solid #B8D9B0;color:var(--brand);display:block}
   .toast.err{background:#FDECEB;border:1px solid #F5C2BE;color:var(--danger);display:block}
-  svg.chart{width:100%;height:175px;display:block}
+  .wifi-box{background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:12px;margin-top:8px}
+  .wifi-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .air-split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .air-col{min-width:0}
+  .air-col + .air-col{border-left:1px solid var(--sub);padding-left:12px}
+  .legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11px;color:var(--muted);margin-bottom:8px}
+  .leg-i{display:inline-flex;align-items:center;gap:5px;font-weight:600}
+  .leg-dot{width:10px;height:10px;border-radius:3px;display:inline-block}
+  svg.chart{width:100%;height:185px;display:block}
+  .tbl-wrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:8px 10px;border-bottom:1px solid var(--sub);white-space:nowrap}
+  th{text-align:right;color:var(--muted);font-weight:600;background:var(--bg)}
+  th:first-child,td:first-child{text-align:left}
+  td{text-align:right}
+  tr:last-child td{border-bottom:none}
   .hidden{display:none}
 </style>
 </head>
@@ -2310,7 +2495,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
       </div>
       <div>
         <h1 style="font-size:17px;line-height:1.15">Atamagri Greenhouse</h1>
-        <div style="font-size:11px;color:var(--muted)" id="hdrDev">ESP32-GH-001</div>
+        <div style="font-size:11px;color:var(--muted)"><span id="hdrDev">ESP32-GH-001</span> &middot; <span id="hdrVer">v0</span></div>
       </div>
     </div>
     <div class="row">
@@ -2335,7 +2520,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
       <!-- Hero Field Summary -->
       <div class="hero">
         <div class="hero-top">
-          <span id="ovBadge" class="badge b-ok">Optimal</span>
+          <span id="ovBadge" class="badge b-ok">Kondisi Optimal</span>
           <span style="font-size:12px;color:#D8E5D3" id="hdrClk">--</span>
         </div>
         <div class="hero-body">
@@ -2352,7 +2537,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
           <div class="mini-grid">
             <div class="mini">
               <div class="mini-k">Suhu</div>
-              <div class="mini-v" id="valTemp">--°C</div>
+              <div class="mini-v" id="valTemp">--&deg;C</div>
             </div>
             <div class="mini">
               <div class="mini-k">Lembab</div>
@@ -2380,22 +2565,29 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         </div>
         <div style="font-size:11px;color:var(--muted);padding:4px 0 8px;border-bottom:1px solid var(--sub)" id="simDiag">Memeriksa modem...</div>
 
-        <div class="op-row">
-          <div>
-            <div style="font-size:11px;color:var(--muted)" id="pwrLabel">Daya (ESP32)</div>
+        <div class="op-row" style="display:block">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+            <div class="row" style="gap:6px">
+              <span style="font-size:11px;color:var(--muted)" id="pwrLabel">Daya</span>
+              <span id="pwrSrcBadge" class="badge b-muted" style="font-size:10px;padding:2px 6px">--</span>
+            </div>
             <strong style="font-size:15px" id="valVolt">-- V</strong>
-            <div style="font-size:10px;color:var(--muted)" id="valVsub"></div>
           </div>
-          <div style="text-align:right;font-size:12px;color:var(--muted)">
-            <div id="valCurr">-- mA</div>
-            <div id="valPwr">-- W</div>
+          <div class="track" style="height:7px;margin:6px 0 5px"><div id="barVolt" class="fill" style="width:0%;background:var(--accent)"></div></div>
+          <div class="meta" style="font-size:11px">
+            <span id="valCurr">-- mA</span>
+            <span id="valPwr">-- W</span>
           </div>
+          <div style="font-size:10px;color:var(--muted);margin-top:3px" id="valVsub"></div>
         </div>
 
         <div class="op-row">
           <div>
             <div style="font-size:11px;color:var(--muted)">Pompa / Relay</div>
-            <span id="rlyBadge" class="badge b-muted" style="margin-top:4px">OFF</span>
+            <div class="row" style="gap:5px;margin-top:4px">
+              <span id="rlyBadge" class="badge b-muted">OFF</span>
+              <span id="pumpModeBadge" class="badge b-muted" style="font-size:10px;padding:2px 6px">Lokal</span>
+            </div>
           </div>
           <div class="row" style="gap:6px">
             <button class="btn sm pri" onclick="setRelay(true)">ON</button>
@@ -2404,20 +2596,58 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
           </div>
         </div>
 
-        <div class="op-row" style="font-size:12px;color:var(--muted)">
-          <span class="badge b-muted" id="staStatus">WiFi Off</span>
+        <!-- Kotak WiFi Cepat + Tombol Konek Langsung -->
+        <div class="op-row" style="display:block;padding-bottom:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div style="min-width:0">
+              <div style="font-size:11px;color:var(--muted)">WiFi Internet (2.4GHz)</div>
+              <div class="row" style="gap:6px;margin-top:3px">
+                <span class="badge b-muted" id="staStatus">WiFi Off</span>
+                <span style="font-size:11px;color:var(--muted)" id="staRssiTxt"></span>
+              </div>
+            </div>
+            <div class="row" style="gap:6px">
+              <button type="button" class="btn sm pri" id="btnToggleQuickWifi" onclick="toggleQuickWifi()">Konek WiFi</button>
+              <button type="button" class="btn sm dan hidden" id="btnQuickDisc" onclick="disconnectWifi()">Putus</button>
+            </div>
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="staDiagTxt">Belum diatur</div>
+
+          <div id="quickWifiBox" class="wifi-box hidden">
+            <div class="field" style="margin-bottom:8px">
+              <label for="qStaSsid">Nama WiFi (SSID)</label>
+              <div class="row">
+                <input id="qStaSsid" placeholder="Pilih atau ketik SSID" style="flex:1;height:36px" oninput="syncWifiInputs('q')">
+                <button type="button" class="btn sm" onclick="scanWifi('qWifiList','qStaSsid','qStaPass')">Scan</button>
+              </div>
+              <div id="qWifiList" class="wifi-chips"></div>
+            </div>
+            <div class="field" style="margin-bottom:8px">
+              <label for="qStaPass">Password WiFi</label>
+              <input id="qStaPass" type="text" autocomplete="off" placeholder="Kosongkan jika terbuka" style="height:36px" oninput="syncWifiInputs('q')">
+            </div>
+            <div class="row" style="justify-content:flex-end">
+              <button type="button" class="btn sm" onclick="toggleQuickWifi(false)">Tutup</button>
+              <button type="button" class="btn sm pri" id="btnQuickConnect" onclick="connectWifiFrom('q')">Konek Sekarang</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="op-row" style="font-size:12px;color:var(--muted);padding-top:8px">
+          <span id="cloudTransport">Cloud</span>
           <strong style="color:var(--fg)" id="cloudStatus">Belum mengirim</strong>
         </div>
       </div>
     </div>
 
+    <!-- 5 Soil Zones (1-3 asli, 4-5 dummy — sama seperti web online) -->
     <div class="sec-h">
       <h2>Kelembaban Tanah</h2>
       <span style="font-size:12px;color:var(--muted)" id="targetRange">Ideal 30% - 75%</span>
     </div>
-    <div class="grid g3">
+    <div class="grid g5">
       <div class="card">
-        <div class="card-h"><strong style="font-size:14px" id="lbl1">Zona 1</strong><span id="bS1" class="badge b-ok">--</span></div>
+        <div class="card-h"><strong style="font-size:13px" id="lbl1">Zona 1</strong><span id="bS1" class="badge b-ok">--</span></div>
         <div style="display:flex;justify-content:space-between;align-items:baseline">
           <div class="val" id="vS1">--%</div>
           <span style="font-size:12px;color:var(--muted)">ADC <b id="adc1">--</b></span>
@@ -2425,7 +2655,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         <div class="track"><div id="band1" class="band"></div><div id="bar1" class="fill" style="width:0%;background:var(--accent)"></div></div>
       </div>
       <div class="card">
-        <div class="card-h"><strong style="font-size:14px" id="lbl2">Zona 2</strong><span id="bS2" class="badge b-ok">--</span></div>
+        <div class="card-h"><strong style="font-size:13px" id="lbl2">Zona 2</strong><span id="bS2" class="badge b-ok">--</span></div>
         <div style="display:flex;justify-content:space-between;align-items:baseline">
           <div class="val" id="vS2">--%</div>
           <span style="font-size:12px;color:var(--muted)">ADC <b id="adc2">--</b></span>
@@ -2433,31 +2663,219 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         <div class="track"><div id="band2" class="band"></div><div id="bar2" class="fill" style="width:0%;background:var(--accent)"></div></div>
       </div>
       <div class="card">
-        <div class="card-h"><strong style="font-size:14px" id="lbl3">Zona 3</strong><span id="bS3" class="badge b-ok">--</span></div>
+        <div class="card-h"><strong style="font-size:13px" id="lbl3">Zona 3</strong><span id="bS3" class="badge b-ok">--</span></div>
         <div style="display:flex;justify-content:space-between;align-items:baseline">
           <div class="val" id="vS3">--%</div>
           <span style="font-size:12px;color:var(--muted)">ADC <b id="adc3">--</b></span>
         </div>
         <div class="track"><div id="band3" class="band"></div><div id="bar3" class="fill" style="width:0%;background:var(--accent)"></div></div>
       </div>
+      <div class="card">
+        <div class="card-h">
+          <div class="row" style="gap:5px"><strong style="font-size:13px">Soil Sensor 4</strong><span class="badge b-muted" style="font-size:10px;padding:2px 6px">Dummy</span></div>
+          <span class="badge b-muted">Kosong</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <div class="val">--</div>
+          <span style="font-size:12px;color:var(--muted)">ADC <b>--</b></span>
+        </div>
+        <div class="track"><div id="band4" class="band"></div><div class="fill" style="width:0%;background:#C9C4B8"></div></div>
+      </div>
+      <div class="card">
+        <div class="card-h">
+          <div class="row" style="gap:5px"><strong style="font-size:13px">Soil Sensor 5</strong><span class="badge b-muted" style="font-size:10px;padding:2px 6px">Dummy</span></div>
+          <span class="badge b-muted">Kosong</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <div class="val">--</div>
+          <span style="font-size:12px;color:var(--muted)">ADC <b>--</b></span>
+        </div>
+        <div class="track"><div id="band5" class="band"></div><div class="fill" style="width:0%;background:#C9C4B8"></div></div>
+      </div>
     </div>
 
+    <!-- Microclimate, Light & Dummy pH Strip (sama seperti web online) -->
+    <div class="sec-h">
+      <h2>Iklim Mikro, Cahaya &amp; pH</h2>
+      <span style="font-size:12px;color:var(--muted)" id="dhtPinTxt">DHT22</span>
+    </div>
+    <div class="grid g2">
+      <!-- Suhu & Kelembaban Udara -->
+      <div class="card">
+        <div class="card-h">
+          <strong style="font-size:14px">Suhu &amp; Kelembaban Udara</strong>
+          <span id="bAir" class="badge b-ok">Normal</span>
+        </div>
+        <div class="air-split">
+          <div class="air-col">
+            <div style="font-size:11px;color:var(--muted)">Suhu Udara</div>
+            <div class="val" style="margin-top:4px" id="vTempCard">--&deg;C</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:4px" id="tempMaxTxt">Max 35&deg;C</div>
+          </div>
+          <div class="air-col">
+            <div style="font-size:11px;color:var(--muted)">Kelembaban</div>
+            <div class="val" style="margin-top:4px" id="vHumCard">--%</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:4px" id="humMaxTxt">Max 85%</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Intensitas Cahaya -->
+      <div class="card">
+        <div class="card-h">
+          <strong style="font-size:14px">Intensitas Cahaya (BH1750)</strong>
+          <span id="bLux" class="badge b-warn">--</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+          <div class="val" id="vLuxCard">-- <span style="font-size:14px;font-weight:600;color:var(--muted)">lux</span></div>
+          <span style="font-size:11px;color:var(--muted)" id="luxNote">Sensor cahaya I2C</span>
+        </div>
+        <div class="track"><div id="barLux" class="fill" style="width:0%;background:#D97706"></div></div>
+        <div class="meta"><span>Gelap</span><span>Teduh</span><span>Terang</span><span>Terik</span></div>
+      </div>
+    </div>
+
+    <!-- Monitoring pH Tanah (Dummy) -->
+    <div class="card" style="margin-top:14px">
+      <div class="card-h">
+        <div class="row" style="gap:6px">
+          <strong style="font-size:14px">Monitoring pH Tanah</strong>
+          <span class="badge b-muted" style="font-size:10px;padding:2px 6px">Dummy</span>
+        </div>
+        <span id="bPh" class="badge b-muted">Belum terpasang</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap">
+        <div class="val"><span id="vPh">--</span> <span style="font-size:14px;font-weight:600;color:var(--muted)">pH</span></div>
+        <span style="font-size:12px;color:var(--muted)" id="phNote">Ideal 5.5 - 7.5 pH &middot; Sensor belum terpasang</span>
+      </div>
+      <div class="track">
+        <div class="band" style="left:39.29%;width:14.29%" title="Ideal pH 5.5 - 7.5"></div>
+        <div id="barPh" class="fill" style="width:0%;background:var(--accent)"></div>
+      </div>
+      <div class="meta"><span>0 (Asam)</span><span>7 (Netral)</span><span>14 (Basa)</span></div>
+    </div>
+
+    <!-- Solar & Daya Monitoring (sama seperti web online) -->
+    <div class="sec-h">
+      <h2>Solar &amp; Daya Monitoring</h2>
+      <div class="row" style="gap:6px">
+        <span id="solSrcBadge" class="badge b-warn">--</span>
+        <span id="solLiveBadge" class="badge b-ok">Live</span>
+      </div>
+    </div>
+    <div class="card">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:12px" id="solDesc">Pantau tegangan, arus, daya, dan akumulasi energi unit greenhouse.</div>
+      <div class="grid g4" style="margin-bottom:14px">
+        <div class="subcard">
+          <div style="font-size:11px;color:var(--muted)" id="solVTtl">Tegangan</div>
+          <div class="val" style="font-size:23px;margin-top:6px"><span id="solVVal">--</span> <span style="font-size:13px;color:var(--muted)">V</span></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solVNote">--</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:11px;color:var(--muted)" id="solATtl">Arus</div>
+          <div class="val" style="font-size:23px;margin-top:6px"><span id="solAVal">--</span> <span style="font-size:13px;color:var(--muted)">A</span></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solANote">-- mA</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:11px;color:var(--muted)" id="solWTtl">Daya</div>
+          <div class="val" style="font-size:23px;margin-top:6px"><span id="solWVal">--</span> <span style="font-size:13px;color:var(--muted)">W</span></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solWNote">V &times; I</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:11px;color:var(--muted)">Energi Sesi Ini</div>
+          <div class="val" style="font-size:23px;margin-top:6px"><span id="solEVal">--</span> <span style="font-size:13px;color:var(--muted)" id="solEUnit">Wh</span></div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px" id="solENote">Akumulasi sejak alat aktif</div>
+        </div>
+      </div>
+
+      <div class="card-h" style="margin-bottom:6px">
+        <strong style="font-size:13px" id="solChartTitle">Kurva Daya &amp; Tegangan</strong>
+        <div class="row" style="gap:4px">
+          <button id="solBtnW" class="btn sm pri" onclick="setSolChart('w')">Daya</button>
+          <button id="solBtnV" class="btn sm" onclick="setSolChart('v')">Tegangan</button>
+          <button id="solBtnA" class="btn sm" onclick="setSolChart('a')">Arus</button>
+        </div>
+      </div>
+      <div id="solLegend" class="legend"></div>
+      <svg id="chartSol" class="chart" viewBox="0 0 460 185"></svg>
+    </div>
+
+    <!-- Grafik Tren (3 Tab: Tanah, Udara, Cahaya) -->
     <div class="sec-h">
       <h2>Grafik Tren</h2>
       <div class="row" style="gap:4px">
         <button id="chSoilBtn" class="btn sm pri" onclick="setChart('soil')">Tanah</button>
         <button id="chAirBtn" class="btn sm" onclick="setChart('air')">Udara</button>
+        <button id="chLightBtn" class="btn sm" onclick="setChart('light')">Cahaya</button>
       </div>
     </div>
     <div class="card">
-      <svg id="chartMain" class="chart" viewBox="0 0 420 175"></svg>
+      <div id="mainLegend" class="legend"></div>
+      <svg id="chartMain" class="chart" viewBox="0 0 460 185"></svg>
+    </div>
+
+    <!-- Tabel Riwayat Data (sama seperti web online) -->
+    <div class="sec-h">
+      <h2>Riwayat (<span id="histCount">0</span>)</h2>
+      <button type="button" class="btn sm hidden" id="btnHistMore" onclick="toggleHistMore()">Lihat semua</button>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden">
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Waktu</th>
+              <th>Tanah</th>
+              <th>Suhu</th>
+              <th>Lembab</th>
+              <th>Cahaya</th>
+              <th>Tegangan</th>
+              <th>Daya</th>
+            </tr>
+          </thead>
+          <tbody id="histBody">
+            <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px">Mengumpulkan data...</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 
   <!-- TAB PENGATURAN -->
   <div id="tabCfg" class="hidden">
+    <!-- Kotak Khusus Koneksi WiFi dengan Tombol Konek Langsung -->
     <div class="card" style="margin-bottom:14px">
-      <div class="card-h"><h2 style="font-size:15px">Jaringan SIM7600G-H &amp; WiFi</h2></div>
+      <div class="card-h">
+        <div>
+          <h2 style="font-size:15px">Koneksi WiFi Internet (2.4GHz)</h2>
+          <div style="font-size:12px;color:var(--muted);margin-top:2px" id="cfgWifiDiag">Belum diatur</div>
+        </div>
+        <span class="badge b-muted" id="cfgWifiBadge">WiFi Off</span>
+      </div>
+      <div class="wifi-box" style="margin-top:0">
+        <div class="grid g2">
+          <div class="field" style="margin-bottom:0">
+            <label for="cStaSsid">Nama WiFi (SSID 2.4GHz)</label>
+            <div class="row">
+              <input id="cStaSsid" placeholder="Nama WiFi / Hotspot" style="flex:1" oninput="syncWifiInputs('c')">
+              <button type="button" class="btn sm" onclick="scanWifi('wifiList','cStaSsid','cStaPass')">Scan WiFi</button>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="cStaPass">Password WiFi (terlihat)</label>
+            <input id="cStaPass" type="text" autocomplete="off" placeholder="Kosongkan jika tanpa password" oninput="syncWifiInputs('c')">
+          </div>
+        </div>
+        <div id="wifiList" class="wifi-chips"></div>
+        <div class="row" style="justify-content:flex-end;margin-top:10px">
+          <button type="button" class="btn sm dan hidden" id="btnCfgDisc" onclick="disconnectWifi()">Putuskan WiFi</button>
+          <button type="button" class="btn sm pri" id="btnCfgConnect" onclick="connectWifiFrom('c')">Konek WiFi</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-h"><h2 style="font-size:15px">Jaringan SIM7600G-H &amp; Cloud</h2></div>
       <div class="grid g2">
         <div class="field">
           <label for="cNetMode">Mode Koneksi</label>
@@ -2480,15 +2898,6 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
             <option value="custom">Custom (Isi APN Manual)</option>
           </select>
         </div>
-        <div class="field">
-          <label for="cStaSsid">WiFi Internet 2.4GHz</label>
-          <div class="row">
-            <input id="cStaSsid" placeholder="Nama WiFi / Hotspot" style="flex:1">
-            <button type="button" class="btn sm" onclick="scanWifi()">Scan WiFi</button>
-          </div>
-          <div id="wifiList" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px"></div>
-        </div>
-        <div class="field"><label for="cStaPass">Password WiFi (terlihat)</label><input id="cStaPass" type="text" autocomplete="off" placeholder="Kosongkan jika tanpa password"></div>
         <div class="field"><label for="cCloudUrl">Cloud URL</label><input id="cCloudUrl"></div>
         <div class="field"><label for="cCloudIntSec">Interval Kirim ESP32 (detik)</label><input id="cCloudIntSec" type="number" min="5" max="3600" step="1"></div>
       </div>
@@ -2510,20 +2919,20 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
     <div class="card" style="margin-bottom:14px">
       <div class="card-h"><h2 style="font-size:15px">Kalibrasi Sensor Tanah</h2></div>
       <div class="grid g3">
-        <div style="background:var(--bg);padding:12px;border-radius:12px;border:1px solid var(--border)">
+        <div class="subcard">
           <div class="card-h"><strong style="font-size:13px">Zona 1 (Pin 32)</strong><span style="font-size:12px;color:var(--muted)">ADC <b id="cAdc1">--</b></span></div>
           <div class="field"><label for="cDry1">Kering (0%)</label><div class="row"><input type="number" id="cDry1" style="flex:1"><button class="btn sm" onclick="grab('cDry1','adc1')">Ambil</button></div></div>
-          <div class="field"><label for="cWet1">Basah (100%)</label><div class="row"><input type="number" id="cWet1" style="flex:1"><button class="btn sm" onclick="grab('cWet1','adc1')">Ambil</button></div></div>
+          <div class="field" style="margin-bottom:0"><label for="cWet1">Basah (100%)</label><div class="row"><input type="number" id="cWet1" style="flex:1"><button class="btn sm" onclick="grab('cWet1','adc1')">Ambil</button></div></div>
         </div>
-        <div style="background:var(--bg);padding:12px;border-radius:12px;border:1px solid var(--border)">
+        <div class="subcard">
           <div class="card-h"><strong style="font-size:13px">Zona 2 (Pin 33)</strong><span style="font-size:12px;color:var(--muted)">ADC <b id="cAdc2">--</b></span></div>
           <div class="field"><label for="cDry2">Kering (0%)</label><div class="row"><input type="number" id="cDry2" style="flex:1"><button class="btn sm" onclick="grab('cDry2','adc2')">Ambil</button></div></div>
-          <div class="field"><label for="cWet2">Basah (100%)</label><div class="row"><input type="number" id="cWet2" style="flex:1"><button class="btn sm" onclick="grab('cWet2','adc2')">Ambil</button></div></div>
+          <div class="field" style="margin-bottom:0"><label for="cWet2">Basah (100%)</label><div class="row"><input type="number" id="cWet2" style="flex:1"><button class="btn sm" onclick="grab('cWet2','adc2')">Ambil</button></div></div>
         </div>
-        <div style="background:var(--bg);padding:12px;border-radius:12px;border:1px solid var(--border)">
+        <div class="subcard">
           <div class="card-h"><strong style="font-size:13px">Zona 3 (Pin 34)</strong><span style="font-size:12px;color:var(--muted)">ADC <b id="cAdc3">--</b></span></div>
           <div class="field"><label for="cDry3">Kering (0%)</label><div class="row"><input type="number" id="cDry3" style="flex:1"><button class="btn sm" onclick="grab('cDry3','adc3')">Ambil</button></div></div>
-          <div class="field"><label for="cWet3">Basah (100%)</label><div class="row"><input type="number" id="cWet3" style="flex:1"><button class="btn sm" onclick="grab('cWet3','adc3')">Ambil</button></div></div>
+          <div class="field" style="margin-bottom:0"><label for="cWet3">Basah (100%)</label><div class="row"><input type="number" id="cWet3" style="flex:1"><button class="btn sm" onclick="grab('cWet3','adc3')">Ambil</button></div></div>
         </div>
       </div>
     </div>
@@ -2534,7 +2943,7 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         <div class="grid g2">
           <div class="field"><label for="cDryMin">Tanah Min (%)</label><input type="number" id="cDryMin"></div>
           <div class="field"><label for="cWetMax">Tanah Max (%)</label><input type="number" id="cWetMax"></div>
-          <div class="field"><label for="cTempMax">Suhu Max (°C)</label><input type="number" id="cTempMax"></div>
+          <div class="field"><label for="cTempMax">Suhu Max (&deg;C)</label><input type="number" id="cTempMax"></div>
           <div class="field"><label for="cHumMax">Lembab Max (%)</label><input type="number" id="cHumMax"></div>
         </div>
       </div>
@@ -2561,27 +2970,70 @@ let liveAdc = {adc1:0, adc2:0, adc3:0};
 let cfgLoaded = false;
 let curRelayAuto = false;
 let chartMode = 'soil';
+let solChartMode = 'w';
 let lastHist = [];
+let lastCfg = {label_1:'Zona 1', label_2:'Zona 2', label_3:'Zona 3', soil_dry_min:30, soil_wet_max:75, temp_max:35, humidity_max:85};
+let showAllHist = false;
+let quickWifiOpen = false;
+let wifiDirty = false;
+let wasStaConnecting = false;
+let toastTimer = null;
+
+function $(id){ return document.getElementById(id); }
 
 function switchTab(t){
-  document.getElementById('tabMon').className = t==='mon'?'':'hidden';
-  document.getElementById('tabCfg').className = t==='cfg'?'':'hidden';
-  document.getElementById('tMon').className = t==='mon'?'tab on':'tab';
-  document.getElementById('tCfg').className = t==='cfg'?'tab on':'tab';
+  $('tabMon').className = t==='mon'?'':'hidden';
+  $('tabCfg').className = t==='cfg'?'':'hidden';
+  $('tMon').className = t==='mon'?'tab on':'tab';
+  $('tCfg').className = t==='cfg'?'tab on':'tab';
 }
 
 function setChart(m){
   chartMode = m;
-  document.getElementById('chSoilBtn').className = m==='soil'?'btn sm pri':'btn sm';
-  document.getElementById('chAirBtn').className = m==='air'?'btn sm pri':'btn sm';
-  renderChart();
+  $('chSoilBtn').className = m==='soil'?'btn sm pri':'btn sm';
+  $('chAirBtn').className = m==='air'?'btn sm pri':'btn sm';
+  $('chLightBtn').className = m==='light'?'btn sm pri':'btn sm';
+  renderMainChart();
+}
+
+function setSolChart(m){
+  solChartMode = m;
+  $('solBtnW').className = m==='w'?'btn sm pri':'btn sm';
+  $('solBtnV').className = m==='v'?'btn sm pri':'btn sm';
+  $('solBtnA').className = m==='a'?'btn sm pri':'btn sm';
+  renderSolChart();
+}
+
+function toggleHistMore(){
+  showAllHist = !showAllHist;
+  renderHistTable();
+}
+
+function toggleQuickWifi(force){
+  quickWifiOpen = (typeof force === 'boolean') ? force : !quickWifiOpen;
+  $('quickWifiBox').className = quickWifiOpen ? 'wifi-box' : 'wifi-box hidden';
+  if(quickWifiOpen){
+    $('qStaSsid').focus();
+  }
+}
+
+function syncWifiInputs(src){
+  wifiDirty = true;
+  if(src === 'q'){
+    $('cStaSsid').value = $('qStaSsid').value;
+    $('cStaPass').value = $('qStaPass').value;
+  } else {
+    $('qStaSsid').value = $('cStaSsid').value;
+    $('qStaPass').value = $('cStaPass').value;
+  }
 }
 
 function toast(ok, msg){
-  const el = document.getElementById('toast');
+  const el = $('toast');
   el.className = 'toast ' + (ok?'ok':'err');
   el.textContent = msg;
-  setTimeout(()=>el.className='toast', 4000);
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>{ el.className='toast'; }, 4500);
 }
 
 function fmt2(v){
@@ -2589,47 +3041,184 @@ function fmt2(v){
   return isFinite(n) ? String(Math.round((n + Number.EPSILON) * 100) / 100) : '--';
 }
 
-function grab(id, k){ document.getElementById(id).value = liveAdc[k]; }
+function grab(id, k){ $(id).value = liveAdc[k]; }
 
 function soilBadge(v, min, max){
+  if(v == null || !isFinite(Number(v))) return ['Kosong', 'b-muted', '#C9C4B8'];
   if(v < min) return ['Kering', 'b-dry', '#B42318'];
   if(v > max) return ['Basah', 'b-wet', '#1D5A8A'];
   return ['Optimal', 'b-ok', '#3B7A20'];
 }
 
+function lightInfo(lux, valid){
+  if(!valid || lux == null || !isFinite(Number(lux))) return {lbl:'--', pct:0, cls:'b-muted'};
+  const v = Number(lux);
+  if(v < 50) return {lbl:'Gelap', pct:12, cls:'b-muted'};
+  if(v < 500) return {lbl:'Teduh', pct:38, cls:'b-wet'};
+  if(v < 5000) return {lbl:'Terang', pct:72, cls:'b-ok'};
+  return {lbl:'Terik', pct:100, cls:'b-warn'};
+}
+
 function renderBars(csq, ok){
   const lvl = !ok ? 0 : (csq>=20?4:csq>=14?3:csq>=8?2:1);
   const hs = [25,50,75,100];
-  document.getElementById('sigBars').innerHTML = hs.map((h,i)=>`<span style="height:${h}%" class="${i<lvl?'on':''}"></span>`).join('');
+  $('sigBars').innerHTML = hs.map((h,i)=>`<span style="height:${h}%" class="${i<lvl?'on':''}"></span>`).join('');
 }
 
-function renderChart(){
-  const svg = document.getElementById('chartMain');
+function fmtHistTime(item){
+  if(item.ts && item.ts > 1600000000){
+    const dt = new Date((item.ts + 7 * 3600) * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}:${pad(dt.getUTCSeconds())}`;
+  }
+  const s = Number(item.u || 0);
+  const m = Math.floor(s / 60), rs = s % 60;
+  return m > 0 ? `${m}m ${String(rs).padStart(2,'0')}d` : `${rs}d`;
+}
+
+function renderSvgChart(svgId, legId, series, opts){
+  const svg = $(svgId);
+  const leg = $(legId);
+  leg.innerHTML = series.map(s=>`<span class="leg-i"><span class="leg-dot" style="background:${s.c}"></span>${s.name}</span>`).join('');
   if(!lastHist || lastHist.length < 2){
-    svg.innerHTML = '<text x="210" y="92" text-anchor="middle" fill="#4E6254" font-size="12">Mengumpulkan data...</text>';
+    svg.innerHTML = '<text x="230" y="96" text-anchor="middle" fill="#4E6254" font-size="12">Menunggu minimal 2 data...</text>';
     return;
   }
-  const W=420, H=175, P=26;
-  const series = chartMode==='soil'
-    ? [{k:'s1',c:'#1F4D2E'},{k:'s2',c:'#3B7A20'},{k:'s3',c:'#7AA34B'}]
-    : [{k:'t',c:'#B42318'},{k:'h',c:'#1D5A8A'}];
+  const W=460, H=185, PL=38, PR=12, PT=16, PB=24;
+  let minV = (opts && opts.fixedMin != null) ? opts.fixedMin : Infinity;
+  let maxV = (opts && opts.fixedMax != null) ? opts.fixedMax : -Infinity;
+  let validCount = 0;
+
+  const seriesPts = series.map(s=>{
+    const vals = lastHist.map(d=>{
+      if(s.validKey && !d[s.validKey]) return null;
+      const raw = s.fn ? s.fn(d) : d[s.k];
+      const n = Number(raw);
+      return (raw != null && isFinite(n)) ? n : null;
+    });
+    vals.forEach(v=>{
+      if(v !== null){
+        validCount++;
+        if(opts && opts.fixedMin == null && v < minV) minV = v;
+        if(opts && opts.fixedMax == null && v > maxV) maxV = v;
+      }
+    });
+    return {s, vals};
+  });
+
+  if(validCount < 2){
+    svg.innerHTML = '<text x="230" y="96" text-anchor="middle" fill="#4E6254" font-size="12">Menunggu data sensor aktif...</text>';
+    return;
+  }
+  if(!isFinite(minV)) minV = 0;
+  if(!isFinite(maxV)) maxV = 100;
+  if(opts && opts.zeroBase && minV > 0) minV = 0;
+  if(maxV - minV < 0.01){
+    const pad = Math.max(Math.abs(maxV) * 0.2, 1);
+    minV = Math.max(0, minV - pad);
+    maxV = maxV + pad;
+  } else if(!(opts && opts.fixedMax != null)){
+    maxV = maxV + (maxV - minV) * 0.1;
+  }
+
   let html = '';
   for(let i=0;i<=4;i++){
-    const y = P + (H-2*P)*(i/4);
-    const lbl = Math.round(100 - 100*(i/4));
-    html += `<line x1="${P}" y1="${y}" x2="${W-10}" y2="${y}" stroke="#ECE8DC" stroke-dasharray="3"/>`;
-    html += `<text x="2" y="${y+4}" fill="#4E6254" font-size="10">${lbl}</text>`;
+    const y = PT + (H-PT-PB)*(i/4);
+    const lblVal = maxV - (maxV - minV)*(i/4);
+    const lbl = maxV >= 1000 ? (lblVal >= 1000 ? fmt2(lblVal/1000)+'k' : String(Math.round(lblVal))) : fmt2(lblVal);
+    html += `<line x1="${PL}" y1="${y.toFixed(1)}" x2="${W-PR}" y2="${y.toFixed(1)}" stroke="#ECE8DC" stroke-dasharray="3"/>`;
+    html += `<text x="${PL-4}" y="${(y+3.5).toFixed(1)}" text-anchor="end" fill="#4E6254" font-size="10">${lbl}</text>`;
   }
-  series.forEach(s=>{
-    const pts = lastHist.map((d,idx)=>{
-      const x = P + (W-P-10)*(idx/(lastHist.length-1));
-      const v = Math.min(Math.max(Number(d[s.k]||0), 0), 100);
-      const y = H - P - (v/100)*(H-2*P);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    }).join(' ');
-    html += `<polyline fill="none" stroke="${s.c}" stroke-width="2.2" points="${pts}"/>`;
+
+  const firstT = fmtHistTime(lastHist[0]);
+  const midT = fmtHistTime(lastHist[Math.floor(lastHist.length/2)]);
+  const lastT = fmtHistTime(lastHist[lastHist.length-1]);
+  html += `<text x="${PL}" y="${H-6}" fill="#4E6254" font-size="10">${firstT}</text>`;
+  html += `<text x="${((PL+W-PR)/2).toFixed(1)}" y="${H-6}" text-anchor="middle" fill="#4E6254" font-size="10">${midT}</text>`;
+  html += `<text x="${W-PR}" y="${H-6}" text-anchor="end" fill="#4E6254" font-size="10">${lastT}</text>`;
+
+  const nPts = lastHist.length;
+  seriesPts.forEach(({s, vals})=>{
+    const coords = [];
+    vals.forEach((v, idx)=>{
+      if(v === null) return;
+      const x = PL + (W-PL-PR)*(idx/(nPts-1));
+      const ratio = (v - minV) / (maxV - minV);
+      const y = (H-PB) - Math.min(Math.max(ratio, 0), 1)*(H-PT-PB);
+      coords.push([x, y]);
+    });
+    if(coords.length < 2) return;
+    const ptsStr = coords.map(p=>`${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    if(s.fill){
+      const baseY = (H-PB).toFixed(1);
+      const areaPts = `${coords[0][0].toFixed(1)},${baseY} ${ptsStr} ${coords[coords.length-1][0].toFixed(1)},${baseY}`;
+      html += `<polygon fill="${s.fill}" fill-opacity="0.35" points="${areaPts}"/>`;
+    }
+    html += `<polyline fill="none" stroke="${s.c}" stroke-width="2.2" stroke-linejoin="round" points="${ptsStr}"/>`;
   });
   svg.innerHTML = html;
+}
+
+function renderMainChart(){
+  if(chartMode === 'soil'){
+    renderSvgChart('chartMain', 'mainLegend', [
+      {k:'s1', c:'#1F4D2E', name: lastCfg.label_1 || 'Zona 1'},
+      {k:'s2', c:'#3B7A20', name: lastCfg.label_2 || 'Zona 2'},
+      {k:'s3', c:'#7AA34B', name: lastCfg.label_3 || 'Zona 3'}
+    ], {fixedMin:0, fixedMax:100});
+  } else if(chartMode === 'air'){
+    renderSvgChart('chartMain', 'mainLegend', [
+      {k:'t', validKey:'dv', c:'#B42318', name:'Suhu (°C)'},
+      {k:'h', validKey:'dv', c:'#1D5A8A', name:'Kelembaban (%)'}
+    ], {fixedMin:0, fixedMax:100});
+  } else {
+    renderSvgChart('chartMain', 'mainLegend', [
+      {k:'lx', validKey:'lv', c:'#D97706', fill:'#FDE68A', name:'Cahaya (lux)'}
+    ], {zeroBase:true});
+  }
+}
+
+function renderSolChart(){
+  if(solChartMode === 'w'){
+    renderSvgChart('chartSol', 'solLegend', [
+      {k:'w', validKey:'pv', c:'#D97706', fill:'#FDE68A', name:'Daya (W)'}
+    ], {zeroBase:true});
+  } else if(solChartMode === 'v'){
+    renderSvgChart('chartSol', 'solLegend', [
+      {k:'v', validKey:'pv', c:'#1F4D2E', fill:'#BBF7D0', name:'Tegangan (V)'}
+    ], {zeroBase:true});
+  } else {
+    renderSvgChart('chartSol', 'solLegend', [
+      {fn:(d)=>d.ma!=null ? Number(d.ma)/1000 : null, validKey:'pv', c:'#1D5A8A', fill:'#BFDBFE', name:'Arus (A)'}
+    ], {zeroBase:true});
+  }
+}
+
+function renderHistTable(){
+  const tbody = $('histBody');
+  const cnt = lastHist ? lastHist.length : 0;
+  $('histCount').textContent = String(cnt);
+  const moreBtn = $('btnHistMore');
+  if(cnt > 8){
+    moreBtn.className = 'btn sm';
+    moreBtn.textContent = showAllHist ? 'Ringkas' : `Lihat semua (${cnt})`;
+  } else {
+    moreBtn.className = 'btn sm hidden';
+  }
+  if(!cnt){
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px">Belum ada data riwayat.</td></tr>';
+    return;
+  }
+  const rows = lastHist.slice().reverse().slice(0, showAllHist ? 30 : 8);
+  tbody.innerHTML = rows.map(r=>`<tr>
+    <td style="color:var(--muted)">${fmtHistTime(r)}</td>
+    <td style="font-weight:700;color:var(--brand)">${r.sa != null ? fmt2(r.sa)+'%' : '--'}</td>
+    <td>${r.dv ? fmt2(r.t)+'&deg;C' : '--'}</td>
+    <td>${r.dv ? fmt2(r.h)+'%' : '--'}</td>
+    <td>${r.lv ? fmt2(r.lx)+' lx' : '--'}</td>
+    <td>${r.pv ? fmt2(r.v)+' V' : '--'}</td>
+    <td>${r.pv ? fmt2(r.w)+' W' : '--'}</td>
+  </tr>`).join('');
 }
 
 const ID_OPERATORS = {
@@ -2643,17 +3232,14 @@ const ID_OPERATORS = {
 };
 
 function applyOperatorPreset(){
-  const op = document.getElementById('cSimOp').value;
-  const adv = document.getElementById('advApn');
-  if(op === 'custom'){
-    adv.open = true;
-    return;
-  }
+  const op = $('cSimOp').value;
+  const adv = $('advApn');
+  if(op === 'custom'){ adv.open = true; return; }
   const p = ID_OPERATORS[op];
   if(p){
-    document.getElementById('cSimApn').value = p.apn;
-    document.getElementById('cSimUser').value = p.user;
-    document.getElementById('cSimPass').value = p.pass;
+    $('cSimApn').value = p.apn;
+    $('cSimUser').value = p.user;
+    $('cSimPass').value = p.pass;
   }
 }
 
@@ -2669,114 +3255,297 @@ function matchOperatorKey(apn){
 }
 
 function populateCfgForm(c){
-  document.getElementById('cNetMode').value = c.net_mode || 'auto';
-  document.getElementById('cSimApn').value = c.sim_apn || 'internet';
-  document.getElementById('cSimOp').value = matchOperatorKey(c.sim_apn);
-  document.getElementById('cSimUser').value = c.sim_user || '';
-  document.getElementById('cSimPass').value = '';
-  document.getElementById('cStaSsid').value = c.sta_ssid || '';
-  document.getElementById('cStaPass').value = c.sta_pass || '';
-  document.getElementById('cCloudUrl').value = c.cloud_url || '';
-  document.getElementById('cCloudIntSec').value = Math.round((c.cloud_interval_ms || 10000) / 1000);
-  document.getElementById('cCloudEn').checked = !!c.cloud_enabled;
-  document.getElementById('cDevId').value = c.device_id;
-  document.getElementById('cLbl1').value = c.label_1;
-  document.getElementById('cLbl2').value = c.label_2;
-  document.getElementById('cLbl3').value = c.label_3;
-  document.getElementById('cDry1').value = c.dry_1;
-  document.getElementById('cWet1').value = c.wet_1;
-  document.getElementById('cDry2').value = c.dry_2;
-  document.getElementById('cWet2').value = c.wet_2;
-  document.getElementById('cDry3').value = c.dry_3;
-  document.getElementById('cWet3').value = c.wet_3;
-  document.getElementById('cDryMin').value = c.soil_dry_min;
-  document.getElementById('cWetMax').value = c.soil_wet_max;
-  document.getElementById('cTempMax').value = c.temp_max;
-  document.getElementById('cHumMax').value = c.humidity_max;
+  if(!c) return;
+  $('cNetMode').value = c.net_mode || 'auto';
+  $('cSimApn').value = c.sim_apn || 'internet';
+  $('cSimOp').value = matchOperatorKey(c.sim_apn);
+  $('cSimUser').value = c.sim_user || '';
+  $('cSimPass').value = '';
+  if(!wifiDirty){
+    $('cStaSsid').value = c.sta_ssid || '';
+    $('cStaPass').value = c.sta_pass || '';
+    $('qStaSsid').value = c.sta_ssid || '';
+    $('qStaPass').value = c.sta_pass || '';
+  }
+  $('cCloudUrl').value = c.cloud_url || '';
+  $('cCloudIntSec').value = Math.round((c.cloud_interval_ms || 10000) / 1000);
+  $('cCloudEn').checked = !!c.cloud_enabled;
+  $('cDevId').value = c.device_id || 'ESP32-GH-001';
+  $('cLbl1').value = c.label_1 || 'Zona 1';
+  $('cLbl2').value = c.label_2 || 'Zona 2';
+  $('cLbl3').value = c.label_3 || 'Zona 3';
+  $('cDry1').value = c.dry_1 ?? 3200;
+  $('cWet1').value = c.wet_1 ?? 1200;
+  $('cDry2').value = c.dry_2 ?? 3200;
+  $('cWet2').value = c.wet_2 ?? 1200;
+  $('cDry3').value = c.dry_3 ?? 3200;
+  $('cWet3').value = c.wet_3 ?? 1200;
+  $('cDryMin').value = c.soil_dry_min ?? 30;
+  $('cWetMax').value = c.soil_wet_max ?? 75;
+  $('cTempMax').value = c.temp_max ?? 35;
+  $('cHumMax').value = c.humidity_max ?? 85;
+}
+
+function updateWifiUi(j){
+  const conn = !!j.sta_connected;
+  const ing = !!j.sta_connecting;
+  const ssid = j.sta_ssid || '';
+  const diag = j.sta_diag || (conn ? ('Terhubung (' + j.sta_ip + ')') : 'Belum diatur');
+  const badgeText = conn ? ('WiFi ' + j.sta_ip) : (ing ? 'Menghubungkan...' : 'WiFi Off');
+  const badgeCls = 'badge ' + (conn ? 'b-ok' : (ing ? 'b-warn' : 'b-muted'));
+
+  $('staStatus').textContent = badgeText;
+  $('staStatus').className = badgeCls;
+  $('staRssiTxt').textContent = (conn && j.sta_rssi) ? `${ssid} (${j.sta_rssi} dBm)` : (ssid && ing ? ssid : '');
+  $('staDiagTxt').textContent = diag;
+
+  $('cfgWifiBadge').textContent = badgeText;
+  $('cfgWifiBadge').className = badgeCls;
+  $('cfgWifiDiag').textContent = conn ? `Terhubung ke ${ssid || 'WiFi'} · IP ${j.sta_ip}${j.sta_rssi ? ' ('+j.sta_rssi+' dBm)' : ''}` : diag;
+
+  $('btnQuickDisc').className = conn ? 'btn sm dan' : 'btn sm dan hidden';
+  $('btnCfgDisc').className = conn ? 'btn sm dan' : 'btn sm dan hidden';
+  $('btnToggleQuickWifi').textContent = quickWifiOpen ? 'Tutup' : (conn ? 'Ganti WiFi' : 'Konek WiFi');
+
+  $('btnQuickConnect').disabled = ing;
+  $('btnQuickConnect').textContent = ing ? 'Menghubungkan...' : 'Konek Sekarang';
+  $('btnCfgConnect').disabled = ing;
+  $('btnCfgConnect').textContent = ing ? 'Menghubungkan...' : 'Konek WiFi';
+
+  if(wasStaConnecting && !ing){
+    if(conn){
+      toast(true, `Berhasil terhubung ke ${ssid || 'WiFi'} (${j.sta_ip})`);
+      if(quickWifiOpen) toggleQuickWifi(false);
+    } else {
+      toast(false, diag || 'Gagal terhubung ke WiFi');
+    }
+  }
+  wasStaConnecting = ing;
 }
 
 async function poll(){
   try{
-    const r = await fetch('/api/sensor-data');
+    const r = await fetch('/api/sensor-data', {cache:'no-store'});
+    if(!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
-    const d = j.latest, c = j.config;
-    document.getElementById('hdrDev').textContent = j.device_id;
-    document.getElementById('hdrClk').textContent = j.clock || (d.uptime_s + 's');
-    document.getElementById('connStatus').textContent = 'Lokal Aktif';
+    const d = j.latest || {};
+    const c = Object.assign({
+      label_1:'Zona 1', label_2:'Zona 2', label_3:'Zona 3',
+      soil_dry_min:30, soil_wet_max:75, temp_max:35, humidity_max:85,
+      relay_auto:false, config_version:0
+    }, j.config || {});
+    lastCfg = c;
 
+    $('hdrDev').textContent = j.device_id || 'ESP32-GH-001';
+    $('hdrVer').textContent = 'v' + (j.config_version ?? c.config_version ?? 0);
+    $('hdrClk').textContent = j.clock || ((d.uptime_s ?? 0) + 's');
+    $('connStatus').textContent = 'Lokal Aktif';
+
+    // SIM7600
     renderBars(j.sim_csq, j.sim_connected);
-    document.getElementById('simStatus').textContent = j.sim_connected
+    $('simStatus').textContent = j.sim_connected
       ? ((j.sim_operator || '4G') + ' (CSQ ' + j.sim_csq + ')')
       : (j.sim_ready ? 'SIM ' + (j.sim_card || '') : 'Offline');
-    document.getElementById('simDiag').textContent = j.sim_diag || '';
+    $('simDiag').textContent = j.sim_diag || '';
 
-    const st = document.getElementById('staStatus');
-    st.textContent = j.sta_connected ? ('WiFi ' + j.sta_ip) : (j.sta_diag || 'WiFi Off');
-    st.className = 'badge ' + (j.sta_connected ? 'b-ok' : 'b-muted');
-    document.getElementById('cloudStatus').textContent = j.cloud_msg || '-';
+    // WiFi & Cloud
+    updateWifiUi(j);
+    $('cloudTransport').textContent = j.cloud_transport && j.cloud_transport !== '-' ? ('Cloud · ' + j.cloud_transport) : 'Cloud';
+    $('cloudStatus').textContent = j.cloud_msg || '-';
 
-    document.getElementById('valTemp').textContent = d.dht_valid ? fmt2(d.temperature_C)+'°C' : '--';
-    document.getElementById('valHum').textContent = d.dht_valid ? fmt2(d.humidity_)+'%' : '--';
-    document.getElementById('valLux').textContent = d.lux_valid ? fmt2(d.light_lux)+' lx' : '--';
+    // Hero mini tiles
+    $('valTemp').textContent = d.dht_valid ? fmt2(d.temperature_C)+'°C' : '--';
+    $('valHum').textContent = d.dht_valid ? fmt2(d.humidity_)+'%' : '--';
+    $('valLux').textContent = d.lux_valid ? fmt2(d.light_lux)+' lx' : '--';
+
+    // Daya (Operational Panel + Solar & Daya Section)
     const pValid = !!(d.power_valid || d.ina_valid);
     const isEst = !d.ina_valid && pValid;
-    const pLbl = d.ina_valid
-      ? 'Daya (INA219)'
-      : (d.power_source === 'esp32_sim' ? 'Daya ESP32 + SIM (Est.)' : 'Daya ESP32 3.3V (Est.)');
-    document.getElementById('pwrLabel').textContent = pLbl;
-    document.getElementById('valVolt').textContent = pValid ? fmt2(d.sol_voltage_V)+' V' : '-- V';
-    document.getElementById('valCurr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_current_mA)+' mA' : '-- mA';
-    document.getElementById('valPwr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_power_W)+' W' : '-- W';
+    const pSrcShort = !pValid ? '--' : (d.ina_valid ? 'INA219' : (d.power_source === 'esp32_sim' ? 'ESP32 + SIM (Est.)' : 'ESP32 3.3V (Est.)'));
+    $('pwrLabel').textContent = 'Daya';
+    $('pwrSrcBadge').textContent = pSrcShort;
+    $('pwrSrcBadge').className = 'badge ' + (d.ina_valid ? 'b-wet' : (pValid ? 'b-warn' : 'b-muted'));
+    $('valVolt').textContent = pValid ? fmt2(d.sol_voltage_V)+' V' : '-- V';
+    $('valCurr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_current_mA)+' mA' : '-- mA';
+    $('valPwr').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_power_W)+' W' : '-- W';
+    const vPct = !pValid ? 0 : (
+      d.power_source === 'esp32_est' ? Math.min(Math.max(((d.sol_voltage_V - 2.7)/0.7)*100, 5), 100)
+      : d.power_source === 'esp32_sim' ? Math.min(Math.max(((d.sol_voltage_V - 3.3)/1.2)*100, 5), 100)
+      : Math.min(Math.max(((d.sol_voltage_V - 3.0)/11.0)*100, 5), 100)
+    );
+    $('barVolt').style.width = vPct.toFixed(1) + '%';
     const subParts = [];
-    if(d.esp_vdd_valid) subParts.push('VDD ' + fmt2(d.esp_vdd_V) + 'V');
-    if(d.sim_vbat_valid) subParts.push('SIM ' + fmt2(d.sim_vbat_V) + 'V');
-    document.getElementById('valVsub').textContent = subParts.join(' · ');
+    if(d.esp_vdd_valid) subParts.push('VDD ESP32: ' + fmt2(d.esp_vdd_V) + ' V');
+    if(d.sim_vbat_valid) subParts.push('VBAT SIM: ' + fmt2(d.sim_vbat_V) + ' V');
+    $('valVsub').textContent = subParts.join(' · ');
 
-    const rb = document.getElementById('rlyBadge');
+    // Solar & Daya Monitoring section
+    $('solSrcBadge').textContent = pSrcShort;
+    $('solSrcBadge').className = 'badge ' + (d.ina_valid ? 'b-wet' : (pValid ? 'b-warn' : 'b-muted'));
+    $('solLiveBadge').textContent = pValid ? 'Live' : 'Menunggu data';
+    $('solLiveBadge').className = 'badge ' + (pValid ? 'b-ok' : 'b-muted');
+    $('solDesc').textContent = isEst
+      ? ('Tegangan internal ESP32' + (d.sim_vbat_valid ? ' & VBAT SIM7600' : '') + ' dengan estimasi konsumsi daya (tanpa sensor INA219).')
+      : 'Pantau karakteristik keluaran panel surya dan suplai daya (INA219).';
+    $('solVTtl').textContent = isEst ? (d.sim_vbat_valid ? 'Tegangan SIM VBAT' : 'Tegangan ESP32') : 'Tegangan PV';
+    $('solVVal').textContent = pValid ? fmt2(d.sol_voltage_V) : '--';
+    $('solVNote').textContent = isEst ? (subParts.join(' · ') || 'Rel internal 3.3V ESP32') : 'Tegangan keluaran panel';
+    $('solATtl').textContent = isEst ? 'Arus ESP32 (Est.)' : 'Arus PV';
+    $('solAVal').textContent = pValid ? (isEst ? '~' : '') + fmt2(Number(d.sol_current_mA)/1000) : '--';
+    $('solANote').textContent = pValid ? `${isEst?'~':''}${fmt2(d.sol_current_mA)} mA` : '-- mA';
+    $('solWTtl').textContent = isEst ? 'Daya ESP32 (Est.)' : 'Daya PV';
+    $('solWVal').textContent = pValid ? (isEst ? '~' : '') + fmt2(d.sol_power_W) : '--';
+    $('solWNote').textContent = isEst ? 'V × I (estimasi software)' : 'V × I';
+    const eWh = Number(j.energy_wh || 0);
+    if(eWh >= 100){
+      $('solEVal').textContent = fmt2(eWh / 1000);
+      $('solEUnit').textContent = 'kWh';
+    } else {
+      $('solEVal').textContent = fmt2(eWh);
+      $('solEUnit').textContent = 'Wh';
+    }
+    $('solENote').textContent = `Uptime ${d.uptime_s ?? 0} dtk`;
+    $('solChartTitle').textContent = isEst ? 'Kurva tegangan & daya ESP32' : 'Kurva keluaran panel';
+
+    // Relay & Pump Mode
+    const rb = $('rlyBadge');
     rb.textContent = d.relay_on ? 'ON' : 'OFF';
     rb.className = 'badge ' + (d.relay_on ? 'b-ok' : 'b-muted');
     curRelayAuto = !!c.relay_auto;
-    const ba = document.getElementById('btnAuto');
+    const pm = j.pump_mode || 'local';
+    const pmLabel = pm === 'ai' ? 'AI' : (pm === 'manual' ? 'Cloud' : (curRelayAuto ? 'Auto' : 'Lokal'));
+    $('pumpModeBadge').textContent = pmLabel;
+    $('pumpModeBadge').className = 'badge ' + (pm === 'ai' || curRelayAuto ? 'b-ok' : 'b-muted');
+    const ba = $('btnAuto');
     ba.textContent = curRelayAuto ? 'Auto ON' : 'Auto';
     ba.className = curRelayAuto ? 'btn sm pri' : 'btn sm';
 
-    // Radial gauge
-    const avg = Math.min(Math.max(Number(d.soil_moisture||0), 0), 100);
-    const arc = document.getElementById('gArc');
+    // Radial gauge & overall status
+    const avg = Math.min(Math.max(Number(d.soil_moisture || 0), 0), 100);
+    const arc = $('gArc');
     arc.setAttribute('stroke-dasharray', `${(avg/100*245).toFixed(1)} 327`);
     arc.setAttribute('stroke', avg < c.soil_dry_min ? '#F97066' : avg > c.soil_wet_max ? '#60A5FA' : '#A3E635');
-    document.getElementById('vAvg').textContent = fmt2(avg) + '%';
+    $('vAvg').textContent = fmt2(avg) + '%';
 
-    const ov = document.getElementById('ovBadge');
+    const ov = $('ovBadge');
     if(avg < c.soil_dry_min){ ov.textContent='Perlu Siram'; ov.className='badge b-dry'; }
     else if(d.dht_valid && d.temperature_C > c.temp_max){ ov.textContent='Suhu Tinggi'; ov.className='badge b-warn'; }
     else { ov.textContent='Kondisi Optimal'; ov.className='badge b-ok'; }
 
-    liveAdc = {adc1:d.soil_adc_1, adc2:d.soil_adc_2, adc3:d.soil_adc_3};
-    document.getElementById('cAdc1').textContent = d.soil_adc_1;
-    document.getElementById('cAdc2').textContent = d.soil_adc_2;
-    document.getElementById('cAdc3').textContent = d.soil_adc_3;
+    // Soil cards (1-3 asli + target band 4-5 dummy)
+    liveAdc = {adc1:d.soil_adc_1 ?? 0, adc2:d.soil_adc_2 ?? 0, adc3:d.soil_adc_3 ?? 0};
+    $('cAdc1').textContent = liveAdc.adc1;
+    $('cAdc2').textContent = liveAdc.adc2;
+    $('cAdc3').textContent = liveAdc.adc3;
 
     [[1,d.soil_moisture_1,d.soil_adc_1,c.label_1],
      [2,d.soil_moisture_2,d.soil_adc_2,c.label_2],
      [3,d.soil_moisture_3,d.soil_adc_3,c.label_3]].forEach(([i,v,adc,lbl])=>{
       const [txt,cls,col] = soilBadge(v, c.soil_dry_min, c.soil_wet_max);
-      document.getElementById('lbl'+i).textContent = lbl;
-      document.getElementById('vS'+i).textContent = fmt2(v) + '%';
-      document.getElementById('adc'+i).textContent = adc;
-      const b = document.getElementById('bS'+i); b.textContent=txt; b.className='badge '+cls;
-      const bar = document.getElementById('bar'+i); bar.style.width=v+'%'; bar.style.background=col;
-      const bd = document.getElementById('band'+i); bd.style.left=c.soil_dry_min+'%'; bd.style.width=Math.max(c.soil_wet_max-c.soil_dry_min,4)+'%';
+      $('lbl'+i).textContent = lbl;
+      $('vS'+i).textContent = fmt2(v) + '%';
+      $('adc'+i).textContent = adc ?? '--';
+      const b = $('bS'+i); b.textContent=txt; b.className='badge '+cls;
+      const bar = $('bar'+i); bar.style.width = Math.min(Math.max(Number(v||0),0),100)+'%'; bar.style.background=col;
+      const bd = $('band'+i); bd.style.left=c.soil_dry_min+'%'; bd.style.width=Math.max(c.soil_wet_max-c.soil_dry_min,4)+'%';
     });
+    [4,5].forEach(i=>{
+      const bd = $('band'+i);
+      if(bd){ bd.style.left=c.soil_dry_min+'%'; bd.style.width=Math.max(c.soil_wet_max-c.soil_dry_min,4)+'%'; }
+    });
+    $('targetRange').textContent = `Ideal ${c.soil_dry_min}% - ${c.soil_wet_max}%`;
 
-    document.getElementById('targetRange').textContent = `Ideal ${c.soil_dry_min}% - ${c.soil_wet_max}%`;
+    // Microclimate & Light detail cards
+    $('dhtPinTxt').textContent = `DHT22 (GPIO ${j.dht_pin ?? 18}) · ${d.dht_valid ? 'Aktif' : 'Menunggu'}`;
+    $('vTempCard').textContent = d.dht_valid ? fmt2(d.temperature_C)+'°C' : '--';
+    $('vHumCard').textContent = d.dht_valid ? fmt2(d.humidity_)+'%' : '--';
+    $('tempMaxTxt').textContent = `Max ${c.temp_max}°C`;
+    $('humMaxTxt').textContent = `Max ${c.humidity_max}%`;
+    const bAir = $('bAir');
+    if(!d.dht_valid){ bAir.textContent='Menunggu'; bAir.className='badge b-muted'; }
+    else if(d.temperature_C > c.temp_max){ bAir.textContent='Suhu Tinggi'; bAir.className='badge b-dry'; }
+    else if(d.humidity_ > c.humidity_max){ bAir.textContent='Lembab Tinggi'; bAir.className='badge b-warn'; }
+    else { bAir.textContent='Normal'; bAir.className='badge b-ok'; }
+
+    const li = lightInfo(d.light_lux, d.lux_valid);
+    $('vLuxCard').innerHTML = (d.lux_valid ? fmt2(d.light_lux) : '--') + ' <span style="font-size:14px;font-weight:600;color:var(--muted)">lux</span>';
+    $('bLux').textContent = li.lbl;
+    $('bLux').className = 'badge ' + li.cls;
+    $('barLux').style.width = li.pct + '%';
+    $('luxNote').textContent = d.lux_valid ? 'BH1750 I2C Aktif' : 'Sensor BH1750 belum terbaca';
+
+    // pH Dummy card
+    const rawPh = (d.ph_valid && d.ph != null) ? Number(d.ph) : (d.soil_ph != null ? Number(d.soil_ph) : null);
+    const bPh = $('bPh');
+    const barPh = $('barPh');
+    if(rawPh !== null && isFinite(rawPh)){
+      const clampedPh = Math.min(Math.max(rawPh, 0), 14);
+      $('vPh').textContent = fmt2(clampedPh);
+      const [ptxt,pcls,pcol] = clampedPh < 5.5 ? ['Asam','b-dry','#B42318'] : clampedPh > 7.5 ? ['Basa','b-wet','#1D5A8A'] : ['Optimal','b-ok','#3B7A20'];
+      bPh.textContent = ptxt; bPh.className = 'badge ' + pcls;
+      barPh.style.width = ((clampedPh / 14) * 100).toFixed(1) + '%';
+      barPh.style.background = pcol;
+      $('phNote').textContent = 'Ideal 5.5 - 7.5 pH';
+    } else {
+      $('vPh').textContent = '--';
+      bPh.textContent = 'Belum terpasang'; bPh.className = 'badge b-muted';
+      barPh.style.width = '0%';
+      $('phNote').textContent = 'Ideal 5.5 - 7.5 pH · Sensor belum terpasang';
+    }
+
     lastHist = j.history || [];
-    renderChart();
+    renderSolChart();
+    renderMainChart();
+    renderHistTable();
 
-    if(!cfgLoaded){ populateCfgForm(c); cfgLoaded = true; }
+    if(!cfgLoaded && j.config){ populateCfgForm(c); cfgLoaded = true; }
   }catch(e){
-    document.getElementById('connStatus').textContent = 'Menghubungkan...';
+    $('connStatus').textContent = 'Menghubungkan...';
   }
+}
+
+async function connectWifiFrom(src){
+  const ssid = (src === 'q' ? $('qStaSsid').value : $('cStaSsid').value).trim();
+  const pass = (src === 'q' ? $('qStaPass').value : $('cStaPass').value);
+  if(!ssid){
+    toast(false, 'Isi atau pilih nama WiFi (SSID) terlebih dahulu');
+    return;
+  }
+  syncWifiInputs(src);
+  $('btnQuickConnect').disabled = true;
+  $('btnCfgConnect').disabled = true;
+  $('btnQuickConnect').textContent = 'Menghubungkan...';
+  $('btnCfgConnect').textContent = 'Menghubungkan...';
+  toast(true, 'Menghubungkan ESP32 ke ' + ssid + '...');
+  try{
+    const r = await fetch('/api/wifi-connect', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ssid, pass})
+    });
+    const j = await r.json();
+    if(j.success){
+      wifiDirty = false;
+      wasStaConnecting = true;
+      toast(true, j.message || ('Menghubungkan ke ' + ssid + '...'));
+      setTimeout(poll, 1200);
+    } else {
+      toast(false, j.message || 'Gagal menyambung WiFi');
+      poll();
+    }
+  }catch(e){
+    toast(false, 'Gagal menghubungi ESP32');
+    poll();
+  }
+}
+
+async function disconnectWifi(){
+  try{
+    const r = await fetch('/api/wifi-disconnect', {method:'POST'});
+    const j = await r.json();
+    toast(!!j.success, j.message || 'WiFi diputuskan');
+    poll();
+  }catch(e){ toast(false, 'Gagal memutuskan WiFi'); }
 }
 
 async function setRelay(on){
@@ -2797,22 +3566,22 @@ async function toggleAuto(){
 
 async function saveCfg(){
   const numVal = (id) => {
-    const raw = document.getElementById(id).value;
+    const raw = $(id).value;
     return raw === '' ? undefined : Number(raw);
   };
   const payload = {
-    net_mode: document.getElementById('cNetMode').value,
-    sim_apn: document.getElementById('cSimApn').value.trim(),
-    sim_user: document.getElementById('cSimUser').value.trim(),
-    sim_pass: document.getElementById('cSimPass').value,
-    sta_ssid: document.getElementById('cStaSsid').value.trim(),
-    sta_pass: document.getElementById('cStaPass').value,
-    cloud_url: document.getElementById('cCloudUrl').value.trim(),
-    cloud_enabled: document.getElementById('cCloudEn').checked,
-    device_id: document.getElementById('cDevId').value.trim(),
-    label_1: document.getElementById('cLbl1').value,
-    label_2: document.getElementById('cLbl2').value,
-    label_3: document.getElementById('cLbl3').value,
+    net_mode: $('cNetMode').value,
+    sim_apn: $('cSimApn').value.trim(),
+    sim_user: $('cSimUser').value.trim(),
+    sim_pass: $('cSimPass').value,
+    sta_ssid: $('cStaSsid').value.trim(),
+    sta_pass: $('cStaPass').value,
+    cloud_url: $('cCloudUrl').value.trim(),
+    cloud_enabled: $('cCloudEn').checked,
+    device_id: $('cDevId').value.trim(),
+    label_1: $('cLbl1').value,
+    label_2: $('cLbl2').value,
+    label_3: $('cLbl3').value,
   };
   const intSec = numVal('cCloudIntSec');
   if(intSec !== undefined && !isNaN(intSec)) payload.cloud_interval_sec = Math.round(intSec);
@@ -2827,13 +3596,13 @@ async function saveCfg(){
   try{
     const r = await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const j = await r.json();
-    if(j.success){ populateCfgForm(j.config); toast(true,'Tersimpan di ESP32'); poll(); }
+    if(j.success){ wifiDirty = false; populateCfgForm(j.config); toast(true,'Tersimpan di ESP32'); poll(); }
     else toast(false,'Gagal menyimpan');
   }catch(e){ toast(false,'Koneksi terputus'); }
 }
 
 async function fetchNowLocal(){
-  const btn = document.getElementById('btnFetchNow');
+  const btn = $('btnFetchNow');
   if(btn) btn.disabled = true;
   toast(true,'Mengambil data sensor sekarang...');
   try{
@@ -2865,11 +3634,11 @@ async function testSim(){
   }catch(e){ toast(false,'Gagal tes SIM7600'); }
 }
 
-async function scanWifi(){
-  const box = document.getElementById('wifiList');
+async function scanWifi(listId, ssidInputId, passInputId){
+  const box = $(listId || 'wifiList');
   box.innerHTML = '<span style="font-size:12px;color:var(--muted)">Memindai WiFi 2.4GHz...</span>';
   try{
-    const r = await fetch('/api/wifi-scan');
+    const r = await fetch('/api/wifi-scan', {cache:'no-store'});
     const j = await r.json();
     if(!j.networks || !j.networks.length){
       box.innerHTML = '<span style="font-size:12px;color:var(--muted)">Tidak ada WiFi 2.4GHz ditemukan</span>';
@@ -2881,8 +3650,17 @@ async function scanWifi(){
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'btn sm';
-      b.textContent = n.ssid + ' (' + n.rssi + ' dBm)';
-      b.onclick = ()=>{ document.getElementById('cStaSsid').value = n.ssid; toast(true,'Dipilih: ' + n.ssid); };
+      b.textContent = n.ssid + (n.open ? ' (Terbuka)' : '') + ' (' + n.rssi + ' dBm)';
+      b.onclick = ()=>{
+        $(ssidInputId || 'cStaSsid').value = n.ssid;
+        syncWifiInputs(ssidInputId === 'qStaSsid' ? 'q' : 'c');
+        if(n.open && passInputId){
+          $(passInputId).value = '';
+          syncWifiInputs(ssidInputId === 'qStaSsid' ? 'q' : 'c');
+        }
+        toast(true,'Dipilih: ' + n.ssid + (n.open ? ' — klik Konek' : ' — isi password lalu klik Konek'));
+        if(passInputId && !n.open) $(passInputId).focus();
+      };
       box.appendChild(b);
     });
   }catch(e){ box.innerHTML = '<span style="font-size:12px;color:var(--danger)">Gagal scan WiFi</span>'; }
@@ -2892,7 +3670,7 @@ async function resetCfg(){
   try{
     const r = await fetch('/api/config/reset',{method:'POST'});
     const j = await r.json();
-    if(j.success){ populateCfgForm(j.config); toast(true,'Dikembalikan ke default'); poll(); }
+    if(j.success){ wifiDirty = false; populateCfgForm(j.config); toast(true,'Dikembalikan ke default'); poll(); }
   }catch(e){ toast(false,'Gagal reset'); }
 }
 
@@ -3007,6 +3785,10 @@ void setup() {
   server.on("/api/sim-reconnect", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/wifi-scan", HTTP_GET, handleApiWifiScan);
   server.on("/api/wifi-scan", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
+  server.on("/api/wifi-connect", HTTP_POST, handleApiWifiConnect);
+  server.on("/api/wifi-connect", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
+  server.on("/api/wifi-disconnect", HTTP_POST, handleApiWifiDisconnect);
+  server.on("/api/wifi-disconnect", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.on("/api/relay", HTTP_POST, handleApiRelay);
   server.on("/api/relay", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(200); });
   server.onNotFound([]() {

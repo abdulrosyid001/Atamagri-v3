@@ -26,6 +26,7 @@ import {
   Gauge,
   BatteryCharging,
   Bot,
+  FlaskConical,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -60,6 +61,8 @@ interface SensorRecord {
   soil_adc_4?: number;
   soil_adc_5?: number;
   light_lux?: number;
+  ph?: number;
+  soil_ph?: number;
   sol_voltage_V?: number;
   sol_current_mA?: number;
   sol_power_W?: number;
@@ -467,6 +470,35 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
     return { label: 'Terik', pct: 100 };
   };
 
+  const phStatus = (v?: number) => {
+    if (v == null || !Number.isFinite(v)) {
+      return {
+        label: 'Belum terpasang',
+        cls: 'bg-gray-100 text-gray-500',
+        barCls: 'bg-gray-300',
+      };
+    }
+    if (v < 5.5) {
+      return {
+        label: 'Asam',
+        cls: 'bg-red-50 text-red-600',
+        barCls: 'bg-red-500',
+      };
+    }
+    if (v > 7.5) {
+      return {
+        label: 'Basa',
+        cls: 'bg-blue-50 text-blue-600',
+        barCls: 'bg-blue-500',
+      };
+    }
+    return {
+      label: 'Optimal',
+      cls: 'bg-green-50 text-green-700',
+      barCls: 'bg-green-600',
+    };
+  };
+
   const latestAvg = computeAvg(latest);
   const synced = latest?.config_version != null && latest.config_version >= config.version;
 
@@ -585,6 +617,12 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
   })();
 
   const lightInfo = lightLevelLabel(latest?.light_lux);
+  const latestPh = latest?.ph ?? latest?.soil_ph;
+  const phInfo = phStatus(latestPh);
+  const phPct =
+    latestPh != null && Number.isFinite(latestPh)
+      ? Math.min(Math.max((latestPh / 14) * 100, 0), 100)
+      : 0;
   const voltPct =
     latest?.sol_voltage_V != null
       ? powerSource === 'esp32_est'
@@ -1114,6 +1152,57 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     className="h-full bg-amber-500 rounded-md transition-all duration-300"
                     style={{ width: `${lightInfo.pct}%` }}
                   />
+                </div>
+              </div>
+            </div>
+
+            {/* Dummy Monitoring pH Tanah */}
+            <div className="md:col-span-2 rounded-xl bg-white border border-gray-200 shadow p-4 flex items-center gap-4">
+              <div className="w-16 h-16 rounded-xl bg-teal-50 border border-teal-100 flex items-center justify-center shrink-0">
+                <FlaskConical className="w-8 h-8 text-teal-700" strokeWidth={1.75} />
+              </div>
+              <div className="flex-1 min-w-0 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-sm font-semibold text-gray-800 truncate">
+                      Monitoring pH Tanah
+                    </span>
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 shrink-0">
+                      Dummy
+                    </span>
+                  </div>
+                  <span className={`text-xs font-semibold px-2 py-0.5 rounded-md shrink-0 ${phInfo.cls}`}>
+                    {phInfo.label}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-2xl font-bold text-gray-800 tabular-nums leading-none">
+                      {latestPh != null && Number.isFinite(latestPh) ? fmtNum(latestPh) : '--'}
+                    </span>
+                    <span className="text-sm font-semibold text-gray-500">pH</span>
+                  </div>
+                  <span className="text-xs text-gray-500 tabular-nums">
+                    {latestPh != null && Number.isFinite(latestPh)
+                      ? 'Ideal 5.5 - 7.5 pH'
+                      : 'Ideal 5.5 - 7.5 pH · Sensor belum terpasang'}
+                  </span>
+                </div>
+                <div className="relative h-2.5 w-full rounded-md bg-gray-100 overflow-hidden">
+                  <div
+                    className="absolute inset-y-0 bg-green-600/15 border-x border-green-600/35"
+                    style={{ left: '39.29%', width: '14.29%' }}
+                    title="Target pH 5.5 - 7.5"
+                  />
+                  <div
+                    className={`relative h-full rounded-md transition-all duration-300 ease-out ${phInfo.barCls}`}
+                    style={{ width: `${phPct}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-gray-400 tabular-nums">
+                  <span>0 (Asam)</span>
+                  <span>7 (Netral)</span>
+                  <span>14 (Basa)</span>
                 </div>
               </div>
             </div>
