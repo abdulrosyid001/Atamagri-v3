@@ -152,6 +152,7 @@ struct GreenhouseConfig {
   int soilWetMax = 75;
   int tempMax = 35;
   int humMax = 85;
+  float plnTariffIdr = 1444.7f; // Tarif PLN R-1 1300/2200 VA (Rp/kWh)
   // Network & SIM7600 settings
   String netMode = "auto"; // "auto" (WiFi fallback SIM7600), "sim", "wifi"
   String simApn = "internet";
@@ -514,6 +515,8 @@ void loadConfig() {
   cfg.soilWetMax      = prefs.getInt("soilWetMax", 75);
   cfg.tempMax         = prefs.getInt("tempMax", 35);
   cfg.humMax          = prefs.getInt("humMax", 85);
+  cfg.plnTariffIdr    = prefs.getFloat("plnTariff", 1444.7f);
+  if (isnan(cfg.plnTariffIdr) || cfg.plnTariffIdr < 100.0f || cfg.plnTariffIdr > 10000.0f) cfg.plnTariffIdr = 1444.7f;
   cfg.netMode         = prefs.getString("netMode", "auto");
   cfg.simApn          = prefs.getString("simApn", "internet");
   cfg.simUser         = prefs.getString("simUser", "");
@@ -577,6 +580,7 @@ void saveConfig() {
   prefs.putInt("soilWetMax", cfg.soilWetMax);
   prefs.putInt("tempMax", cfg.tempMax);
   prefs.putInt("humMax", cfg.humMax);
+  prefs.putFloat("plnTariff", cfg.plnTariffIdr);
   prefs.putString("netMode", cfg.netMode);
   prefs.putString("simApn", cfg.simApn);
   prefs.putString("simUser", cfg.simUser);
@@ -2037,6 +2041,7 @@ void fillConfigJson(JsonObject c) {
   c["soil_wet_max"] = cfg.soilWetMax;
   c["temp_max"] = cfg.tempMax;
   c["humidity_max"] = cfg.humMax;
+  c["pln_tariff_idr"] = round(cfg.plnTariffIdr * 100.0f) / 100.0f;
   c["net_mode"] = cfg.netMode;
   c["sim_apn"] = cfg.simApn;
   c["sim_user"] = cfg.simUser;
@@ -2227,6 +2232,12 @@ void handleApiPostConfig() {
   if (doc.containsKey("humidity_max")) {
     int v = constrain(doc["humidity_max"].as<int>(), 0, 100);
     if (v > 0) cfg.humMax = v;
+  }
+  if (doc.containsKey("pln_tariff_idr")) {
+    float tf = doc["pln_tariff_idr"].as<float>();
+    if (!isnan(tf) && tf >= 100.0f && tf <= 10000.0f) {
+      cfg.plnTariffIdr = round(tf * 100.0f) / 100.0f;
+    }
   }
   if (doc.containsKey("relay_auto"))   cfg.relayAuto = doc["relay_auto"].as<bool>();
 
@@ -2926,6 +2937,32 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
         </div>
       </div>
 
+      <!-- Penghematan Listrik dalam Rupiah -->
+      <div class="subcard" style="background:#EFF7EC;border-color:#C5DFBE;margin-bottom:14px">
+        <div class="card-h" style="margin-bottom:8px">
+          <strong style="font-size:13px">Estimasi Penghematan Listrik (Rupiah)</strong>
+          <span id="rpTariffBadge" class="badge b-ok">Rp 1.444,7/kWh</span>
+        </div>
+        <div class="grid g3">
+          <div style="background:#fff;border:1px solid #D7E8D2;border-radius:10px;padding:10px">
+            <div style="font-size:11px;color:var(--muted)">Penghematan Solar (Sesi)</div>
+            <div style="font-size:20px;font-weight:700;color:var(--brand);margin-top:4px" id="rpSolActual">Rp --</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:3px" id="rpSolActualNote">Menunggu INA219</div>
+          </div>
+          <div style="background:#fff;border:1px solid #D7E8D2;border-radius:10px;padding:10px">
+            <div style="font-size:11px;color:var(--muted)">Proyeksi Hemat / Bulan</div>
+            <div style="font-size:20px;font-weight:700;color:var(--brand);margin-top:4px" id="rpSolMonth">Rp --</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:3px" id="rpSolYearNote">Asumsi 5 jam/hari &times; 30 hari</div>
+          </div>
+          <div style="background:#fff;border:1px solid #D7E8D2;border-radius:10px;padding:10px">
+            <div style="font-size:11px;color:var(--muted)">Biaya Beban (jika PLN)</div>
+            <div style="font-size:20px;font-weight:700;color:var(--fg);margin-top:4px" id="rpLoadMonth">Rp --</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:3px" id="rpLoadNote">Estimasi 24 jam &times; 30 hari</div>
+          </div>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-top:8px" id="rpNetLine"></div>
+      </div>
+
       <div class="card-h" style="margin-bottom:6px">
         <strong style="font-size:13px" id="solChartTitle">Kurva Daya Solar vs Beban</strong>
         <div class="row" style="gap:4px">
@@ -3084,6 +3121,15 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
           <div class="field"><label for="cTempMax">Suhu Max (&deg;C)</label><input type="number" id="cTempMax"></div>
           <div class="field"><label for="cHumMax">Lembab Max (%)</label><input type="number" id="cHumMax"></div>
         </div>
+        <div class="field" style="margin-bottom:0;margin-top:4px">
+          <label for="cPlnTariff">Tarif Listrik PLN (Rp / kWh)</label>
+          <input type="number" id="cPlnTariff" min="100" max="10000" step="0.1" placeholder="1444.7">
+          <div class="row" style="gap:5px;margin-top:4px">
+            <button type="button" class="btn sm" onclick="$('cPlnTariff').value='1352'">900 VA</button>
+            <button type="button" class="btn sm" onclick="$('cPlnTariff').value='1444.7'">1300/2200 VA</button>
+            <button type="button" class="btn sm" onclick="$('cPlnTariff').value='1699.53'">3500+ VA</button>
+          </div>
+        </div>
       </div>
       <div class="card">
         <div class="card-h"><h2 style="font-size:15px">Identitas</h2></div>
@@ -3177,6 +3223,16 @@ function toast(ok, msg){
 function fmt2(v){
   const n = Number(v);
   return isFinite(n) ? String(Math.round((n + Number.EPSILON) * 100) / 100) : '--';
+}
+
+function fmtRp(v, signed){
+  const n = Number(v);
+  if(v == null || !isFinite(n)) return 'Rp --';
+  const sign = n < 0 ? '-' : (signed && n > 0 ? '+' : '');
+  const abs = Math.abs(n);
+  if(abs === 0) return 'Rp 0';
+  if(abs >= 100) return sign + 'Rp ' + Math.round(abs).toLocaleString('id-ID');
+  return sign + 'Rp ' + abs.toFixed(2).replace('.', ',');
 }
 
 function grab(id, k){ $(id).value = liveAdc[k]; }
@@ -3425,6 +3481,7 @@ function populateCfgForm(c){
   $('cWetMax').value = c.soil_wet_max ?? 75;
   $('cTempMax').value = c.temp_max ?? 35;
   $('cHumMax').value = c.humidity_max ?? 85;
+  $('cPlnTariff').value = c.pln_tariff_idr ?? 1444.7;
 }
 
 function updateWifiUi(j){
@@ -3595,6 +3652,26 @@ async function poll(){
       $('netWVal').style.color = 'var(--fg)';
       $('netWNote').textContent = 'Solar − Beban';
     }
+
+    // Konversi Penghematan Rupiah (Tarif PLN)
+    const tariff = Number(c.pln_tariff_idr || 1444.7);
+    $('rpTariffBadge').textContent = 'Rp ' + tariff.toLocaleString('id-ID', {maximumFractionDigits:2}) + '/kWh';
+    const solRpAct = (solWh / 1000) * tariff;
+    const loadRpAct = (loadWh / 1000) * tariff;
+    const solRpMon = hasIna && solW != null ? ((solW * 5 * 30) / 1000) * tariff : null;
+    const solRpYr  = hasIna && solW != null ? ((solW * 5 * 365) / 1000) * tariff : null;
+    const loadRpMon = loadW != null ? ((loadW * 24 * 30) / 1000) * tariff : null;
+    $('rpSolActual').textContent = hasIna ? fmtRp(solRpAct) : 'Rp --';
+    $('rpSolActualNote').textContent = hasIna ? `Dari ${fmt2(solWh)} Wh (${fmt2(solWh/1000)} kWh)` : 'Menunggu INA219';
+    $('rpSolMonth').textContent = solRpMon != null ? fmtRp(solRpMon) : 'Rp --';
+    $('rpSolYearNote').textContent = solRpYr != null ? `~${fmtRp(solRpYr)}/thn (5 jam/hari)` : 'Asumsi 5 jam/hari × 30 hari';
+    $('rpLoadMonth').textContent = loadRpMon != null ? (fmtRp(loadRpMon) + '/bln') : 'Rp --';
+    const netMonRp = (solRpMon != null && loadRpMon != null) ? (solRpMon - loadRpMon) : null;
+    $('rpLoadNote').textContent = `Sesi: ${fmtRp(loadRpAct)}` + (netMonRp != null ? ` · Net/bln ${fmtRp(netMonRp, true)}` : '');
+    $('rpNetLine').textContent = hasIna
+      ? `Selisih sesi ini: ${fmtRp(solRpAct - loadRpAct, true)} (Solar ${fmtRp(solRpAct)} − Beban ${fmtRp(loadRpAct)})`
+      : '';
+
     $('solChartTitle').textContent = 'Kurva Daya Solar vs Beban Rangkaian';
 
     // Relay & Pump Mode
@@ -3780,7 +3857,8 @@ async function saveCfg(){
     ['dry_2','cDry2'],['wet_2','cWet2'],
     ['dry_3','cDry3'],['wet_3','cWet3'],
     ['soil_dry_min','cDryMin'],['soil_wet_max','cWetMax'],
-    ['temp_max','cTempMax'],['humidity_max','cHumMax']
+    ['temp_max','cTempMax'],['humidity_max','cHumMax'],
+    ['pln_tariff_idr','cPlnTariff']
   ];
   optNums.forEach(([k,id])=>{ const v = numVal(id); if(v !== undefined && !isNaN(v)) payload[k] = v; });
   try{

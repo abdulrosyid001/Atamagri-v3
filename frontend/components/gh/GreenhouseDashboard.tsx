@@ -106,6 +106,7 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   soil_wet_max: 75,
   temp_max: 35,
   humidity_max: 85,
+  pln_tariff_idr: 1444.7,
   label_1: 'Zona 1',
   label_2: 'Zona 2',
   label_3: 'Zona 3',
@@ -124,6 +125,20 @@ function round2(v: number): number {
 function fmtNum(v?: number | null, fallback = '--'): string {
   if (v == null || !Number.isFinite(v)) return fallback;
   return String(round2(v));
+}
+
+function fmtRupiah(v?: number | null, signed = false): string {
+  if (v == null || !Number.isFinite(v)) return 'Rp --';
+  const sign = v < 0 ? '-' : signed && v > 0 ? '+' : '';
+  const abs = Math.abs(v);
+  if (abs === 0) return 'Rp 0';
+  if (abs >= 100) {
+    return `${sign}Rp ${Math.round(abs).toLocaleString('id-ID')}`;
+  }
+  return `${sign}Rp ${abs.toLocaleString('id-ID', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
 
 /** 4-bar cellular signal strength visual derived from CSQ (0-31) */
@@ -657,6 +672,46 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
     }
     return { kwh: wh / 1000, wh, samples: pts.length };
   })();
+
+  // --- Konversi Energi ke Rupiah (Tarif PLN) ---
+  const plnTariffIdr = config.pln_tariff_idr ?? 1444.7;
+  const solarWhActual = hasInaSolar
+    ? Math.max(solarToday.samples >= 2 ? solarToday.wh : 0, latest?.solar_energy_wh ?? 0)
+    : 0;
+  const loadWhActual = (() => {
+    const todayStr = new Date().toDateString();
+    const pts = readings
+      .map((r) => ({
+        t: new Date(r.received_at || r.timestamp || '').getTime(),
+        p: r.load_power_W != null && Number.isFinite(r.load_power_W) ? r.load_power_W : undefined,
+      }))
+      .filter(
+        (x): x is { t: number; p: number } =>
+          !isNaN(x.t) && x.p != null && new Date(x.t).toDateString() === todayStr
+      )
+      .sort((a, b) => a.t - b.t);
+    let wh = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const dtH = (pts[i].t - pts[i - 1].t) / 3600000;
+      if (dtH > 0 && dtH <= 2 / 60) wh += ((pts[i].p + pts[i - 1].p) / 2) * dtH;
+    }
+    return Math.max(wh, latest?.load_energy_wh ?? 0);
+  })();
+  const solarSavedActualRp = (solarWhActual / 1000) * plnTariffIdr;
+  const loadCostActualRp = (loadWhActual / 1000) * plnTariffIdr;
+  const netSavedActualRp = solarSavedActualRp - loadCostActualRp;
+  // Proyeksi bulanan & tahunan: Solar asumsi 5 jam efektif/hari (PSH 5h), Beban 24 jam/hari
+  const estMonthlySolarRp =
+    hasInaSolar && pvPower != null ? ((pvPower * 5 * 30) / 1000) * plnTariffIdr : undefined;
+  const estYearlySolarRp =
+    hasInaSolar && pvPower != null ? ((pvPower * 5 * 365) / 1000) * plnTariffIdr : undefined;
+  const activeLoadForProj = loadPower ?? (isEspPowerEst ? pvPower : undefined);
+  const estMonthlyLoadRp =
+    activeLoadForProj != null ? ((activeLoadForProj * 24 * 30) / 1000) * plnTariffIdr : undefined;
+  const estMonthlyNetRp =
+    estMonthlySolarRp != null && estMonthlyLoadRp != null
+      ? estMonthlySolarRp - estMonthlyLoadRp
+      : undefined;
 
   const lightInfo = lightLevelLabel(latest?.light_lux);
   const latestPh = latest?.ph ?? latest?.soil_ph;
@@ -1500,6 +1555,75 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               })}
             </div>
 
+            {/* Penghematan Listrik dalam Rupiah (Konversi Tarif PLN) */}
+            <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-emerald-950">
+                    Estimasi Penghematan Listrik (Rupiah)
+                  </h3>
+                  <p className="text-[11px] text-emerald-800/80 mt-0.5">
+                    Konversi energi solar &amp; beban rangkaian berdasarkan Tarif Dasar Listrik PLN.
+                  </p>
+                </div>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-white border border-emerald-200 text-[11px] font-semibold text-emerald-800 tabular-nums">
+                  Tarif: Rp {plnTariffIdr.toLocaleString('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}/kWh
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-lg bg-white border border-emerald-100 p-3 space-y-1">
+                  <div className="text-[11px] font-medium text-gray-500">Penghematan Solar (Terkumpul)</div>
+                  <div className="text-xl font-bold text-emerald-700 tabular-nums leading-tight">
+                    {hasInaSolar ? fmtRupiah(solarSavedActualRp) : 'Rp --'}
+                  </div>
+                  <div className="text-[11px] text-gray-500 tabular-nums">
+                    {hasInaSolar
+                      ? `Dari ${fmtNum(solarWhActual)} Wh (${fmtNum(solarWhActual / 1000)} kWh)`
+                      : 'Menunggu sensor INA219'}
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-white border border-emerald-100 p-3 space-y-1">
+                  <div className="text-[11px] font-medium text-gray-500">Proyeksi Hemat / Bulan</div>
+                  <div className="text-xl font-bold text-emerald-700 tabular-nums leading-tight">
+                    {estMonthlySolarRp != null ? fmtRupiah(estMonthlySolarRp) : 'Rp --'}
+                  </div>
+                  <div className="text-[11px] text-gray-500 tabular-nums">
+                    {estYearlySolarRp != null
+                      ? `~${fmtRupiah(estYearlySolarRp)}/tahun (asumsi 5 jam/hari)`
+                      : 'Asumsi 5 jam penyinaran/hari'}
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-white border border-emerald-100 p-3 space-y-1">
+                  <div className="text-[11px] font-medium text-gray-500">Biaya Beban (jika PLN)</div>
+                  <div className="text-xl font-bold text-gray-800 tabular-nums leading-tight">
+                    {estMonthlyLoadRp != null ? `${fmtRupiah(estMonthlyLoadRp)}/bln` : 'Rp --'}
+                  </div>
+                  <div className="text-[11px] text-gray-500 tabular-nums">
+                    {loadWhActual > 0
+                      ? `Sesi ini: ${fmtRupiah(loadCostActualRp)}${
+                          estMonthlyNetRp != null
+                            ? ` • Net/bln ${fmtRupiah(estMonthlyNetRp, true)}`
+                            : ''
+                        }`
+                      : 'Estimasi 24 jam × 30 hari'}
+                  </div>
+                </div>
+              </div>
+
+              {hasInaSolar && solarWhActual > 0 && loadWhActual > 0 && (
+                <div className="text-[11px] text-emerald-900/80 tabular-nums">
+                  Selisih nilai sesi/hari ini:{' '}
+                  <strong className={netSavedActualRp >= 0 ? 'text-emerald-700' : 'text-red-600'}>
+                    {fmtRupiah(netSavedActualRp, true)}
+                  </strong>{' '}
+                  (Solar {fmtRupiah(solarSavedActualRp)} &minus; Beban {fmtRupiah(loadCostActualRp)})
+                </div>
+              )}
+            </div>
+
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-gray-800">
@@ -1960,6 +2084,51 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     }}
                     className="h-11 w-full px-3 rounded-lg bg-gray-50 border border-gray-200 text-sm tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-600"
                   />
+                </div>
+                <div className="col-span-2 space-y-1.5 pt-2 border-t border-gray-100">
+                  <label htmlFor="cfg-pln-tariff" className="text-xs font-medium text-gray-500">
+                    Tarif Listrik PLN (Rp / kWh) untuk Hitung Penghematan
+                  </label>
+                  <input
+                    id="cfg-pln-tariff"
+                    type="number"
+                    min={100}
+                    max={10000}
+                    step={0.1}
+                    value={draft.pln_tariff_idr ?? 1444.7}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setDraft({
+                        ...draft,
+                        pln_tariff_idr: Number.isFinite(v) ? v : 1444.7,
+                      });
+                      setDirty(true);
+                    }}
+                    className="h-11 w-full px-3 rounded-lg bg-gray-50 border border-gray-200 text-sm tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-600"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { label: '900 VA (Rp 1.352)', val: 1352 },
+                      { label: '1300/2200 VA (Rp 1.444,7)', val: 1444.7 },
+                      { label: '3500+ VA / Bisnis (Rp 1.699,5)', val: 1699.53 },
+                    ].map((p) => (
+                      <button
+                        key={p.val}
+                        type="button"
+                        onClick={() => {
+                          setDraft({ ...draft, pln_tariff_idr: p.val });
+                          setDirty(true);
+                        }}
+                        className={`px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
+                          Math.abs((draft.pln_tariff_idr ?? 1444.7) - p.val) < 0.5
+                            ? 'bg-green-600 text-white border-green-600'
+                            : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             </section>
