@@ -17,6 +17,17 @@ interface SensorData {
   sol_current_mA?: number;
   sol_power_W?: number;
   power_source?: string;
+  ina_valid?: boolean;
+  ina_reversed?: boolean;
+  solar_energy_wh?: number;
+  load_voltage_V?: number;
+  load_current_mA?: number;
+  load_power_W?: number;
+  load_source?: string;
+  load_energy_wh?: number;
+  net_power_W?: number;
+  backup_ratio_pct?: number;
+  backup_status?: string;
   esp_vdd_V?: number;
   sim_vbat_V?: number;
   soil_moisture?: number;
