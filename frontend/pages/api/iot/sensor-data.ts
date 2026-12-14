@@ -26,6 +26,8 @@ interface SensorData {
   soil_adc_1?: number;
   soil_adc_2?: number;
   soil_adc_3?: number;
+  ph?: number;
+  soil_ph?: number;
   relay_on?: boolean;
   net_mode?: string;
   sim_csq?: number;
