@@ -700,14 +700,55 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
   const solarSavedActualRp = (solarWhActual / 1000) * plnTariffIdr;
   const loadCostActualRp = (loadWhActual / 1000) * plnTariffIdr;
   const netSavedActualRp = solarSavedActualRp - loadCostActualRp;
-  // Proyeksi bulanan & tahunan: Solar asumsi 5 jam efektif/hari (PSH 5h), Beban 24 jam/hari
-  const estMonthlySolarRp =
-    hasInaSolar && pvPower != null ? ((pvPower * 5 * 30) / 1000) * plnTariffIdr : undefined;
-  const estYearlySolarRp =
-    hasInaSolar && pvPower != null ? ((pvPower * 5 * 365) / 1000) * plnTariffIdr : undefined;
-  const activeLoadForProj = loadPower ?? (isEspPowerEst ? pvPower : undefined);
-  const estMonthlyLoadRp =
-    activeLoadForProj != null ? ((activeLoadForProj * 24 * 30) / 1000) * plnTariffIdr : undefined;
+
+  // Rata-rata daya REAL dari riwayat pembacaan aktual (INA219 & beban rangkaian)
+  const realSolarSamples = readings
+    .filter((r) => r.ina_valid === true || r.power_source === 'ina219')
+    .map((r) => solarPowerOf(r))
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const avgRealSolarW =
+    realSolarSamples.length > 0
+      ? round2(realSolarSamples.reduce((a, b) => a + b, 0) / realSolarSamples.length)
+      : hasInaSolar && pvPower != null
+      ? pvPower
+      : undefined;
+
+  const realLoadSamples = readings
+    .map((r) =>
+      r.load_power_W != null && Number.isFinite(r.load_power_W)
+        ? r.load_power_W
+        : r.power_source === 'esp32_est' || r.power_source === 'esp32_sim'
+        ? solarPowerOf(r)
+        : undefined
+    )
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const avgRealLoadW =
+    realLoadSamples.length > 0
+      ? round2(realLoadSamples.reduce((a, b) => a + b, 0) / realLoadSamples.length)
+      : loadPower ?? (isEspPowerEst ? pvPower : undefined);
+
+  // Estimasi Per Hari & Per Bulan berbasis data real:
+  // - Solar: rata-rata daya real INA219 × 5 jam penyinaran efektif/hari (atau realisasi Wh hari ini jika lebih besar)
+  // - Beban: rata-rata daya beban real × 24 jam/hari (atau realisasi Wh hari ini jika lebih besar)
+  const estDailySolarWh =
+    avgRealSolarW != null ? Math.max(solarWhActual, avgRealSolarW * 5) : undefined;
+  const estDailySolarRp =
+    estDailySolarWh != null ? (estDailySolarWh / 1000) * plnTariffIdr : undefined;
+  const estMonthlySolarKwh = estDailySolarWh != null ? (estDailySolarWh * 30) / 1000 : undefined;
+  const estMonthlySolarRp = estDailySolarRp != null ? estDailySolarRp * 30 : undefined;
+  const estYearlySolarRp = estDailySolarRp != null ? estDailySolarRp * 365 : undefined;
+
+  const estDailyLoadWh =
+    avgRealLoadW != null ? Math.max(loadWhActual, avgRealLoadW * 24) : undefined;
+  const estDailyLoadRp =
+    estDailyLoadWh != null ? (estDailyLoadWh / 1000) * plnTariffIdr : undefined;
+  const estMonthlyLoadKwh = estDailyLoadWh != null ? (estDailyLoadWh * 30) / 1000 : undefined;
+  const estMonthlyLoadRp = estDailyLoadRp != null ? estDailyLoadRp * 30 : undefined;
+
+  const estDailyNetRp =
+    estDailySolarRp != null && estDailyLoadRp != null
+      ? estDailySolarRp - estDailyLoadRp
+      : undefined;
   const estMonthlyNetRp =
     estMonthlySolarRp != null && estMonthlyLoadRp != null
       ? estMonthlySolarRp - estMonthlyLoadRp
@@ -1555,15 +1596,21 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               })}
             </div>
 
-            {/* Penghematan Listrik dalam Rupiah (Konversi Tarif PLN) */}
+            {/* Penghematan Listrik & Estimasi Biaya Per Hari / Per Bulan (Data Real) */}
             <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-emerald-950">
-                    Estimasi Penghematan Listrik (Rupiah)
+                    Penghematan Listrik &amp; Estimasi Biaya (Data Real)
                   </h3>
-                  <p className="text-[11px] text-emerald-800/80 mt-0.5">
-                    Konversi energi solar &amp; beban rangkaian berdasarkan Tarif Dasar Listrik PLN.
+                  <p className="text-[11px] text-emerald-800/80 mt-0.5 tabular-nums">
+                    {avgRealSolarW != null || avgRealLoadW != null
+                      ? `Rata-rata real: Solar ${
+                          avgRealSolarW != null ? `${fmtNum(avgRealSolarW)} W` : '--'
+                        } (${realSolarSamples.length} data) · Beban ~${
+                          avgRealLoadW != null ? `${fmtNum(avgRealLoadW)} W` : '--'
+                        } (${realLoadSamples.length} data)`
+                      : 'Dihitung otomatis dari rata-rata daya real INA219 & beban rangkaian.'}
                   </p>
                 </div>
                 <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-white border border-emerald-200 text-[11px] font-semibold text-emerald-800 tabular-nums">
@@ -1571,57 +1618,83 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="rounded-lg bg-white border border-emerald-100 p-3 space-y-1">
-                  <div className="text-[11px] font-medium text-gray-500">Penghematan Solar (Terkumpul)</div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {/* 1. Aktual Terkumpul */}
+                <div className="rounded-lg bg-white border border-emerald-100 p-3.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-gray-500">Aktual Terkumpul (Hari Ini)</div>
                   <div className="text-xl font-bold text-emerald-700 tabular-nums leading-tight">
                     {hasInaSolar ? fmtRupiah(solarSavedActualRp) : 'Rp --'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
-                    {hasInaSolar
-                      ? `Dari ${fmtNum(solarWhActual)} Wh (${fmtNum(solarWhActual / 1000)} kWh)`
-                      : 'Menunggu sensor INA219'}
+                    Solar: {hasInaSolar ? `${fmtNum(solarWhActual)} Wh (${fmtNum(solarWhActual / 1000)} kWh)` : 'Menunggu INA219'}
+                  </div>
+                  <div className="pt-1.5 border-t border-gray-100 text-[11px] text-gray-600 space-y-0.5 tabular-nums">
+                    <div>Biaya Beban PLN: <strong>{loadWhActual > 0 ? fmtRupiah(loadCostActualRp) : 'Rp 0'}</strong> ({fmtNum(loadWhActual)} Wh)</div>
+                    {hasInaSolar && (
+                      <div>
+                        Selisih Aktual:{' '}
+                        <strong className={netSavedActualRp >= 0 ? 'text-emerald-700' : 'text-red-600'}>
+                          {fmtRupiah(netSavedActualRp, true)}
+                        </strong>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="rounded-lg bg-white border border-emerald-100 p-3 space-y-1">
-                  <div className="text-[11px] font-medium text-gray-500">Proyeksi Hemat / Bulan</div>
+                {/* 2. Estimasi Per Hari */}
+                <div className="rounded-lg bg-white border border-emerald-100 p-3.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-gray-500">Estimasi Per Hari</div>
                   <div className="text-xl font-bold text-emerald-700 tabular-nums leading-tight">
-                    {estMonthlySolarRp != null ? fmtRupiah(estMonthlySolarRp) : 'Rp --'}
+                    {estDailySolarRp != null ? `${fmtRupiah(estDailySolarRp)}/hari` : 'Rp --'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
-                    {estYearlySolarRp != null
-                      ? `~${fmtRupiah(estYearlySolarRp)}/tahun (asumsi 5 jam/hari)`
-                      : 'Asumsi 5 jam penyinaran/hari'}
+                    Solar: {estDailySolarWh != null ? `${fmtNum(estDailySolarWh)} Wh/hari (5 jam/hari)` : 'Menunggu data INA219'}
+                  </div>
+                  <div className="pt-1.5 border-t border-gray-100 text-[11px] text-gray-600 space-y-0.5 tabular-nums">
+                    <div>
+                      Biaya Beban PLN:{' '}
+                      <strong>{estDailyLoadRp != null ? `${fmtRupiah(estDailyLoadRp)}/hari` : 'Rp --'}</strong>
+                      {estDailyLoadWh != null ? ` (${fmtNum(estDailyLoadWh)} Wh)` : ''}
+                    </div>
+                    {estDailyNetRp != null && (
+                      <div>
+                        Selisih / Hari:{' '}
+                        <strong className={estDailyNetRp >= 0 ? 'text-emerald-700' : 'text-red-600'}>
+                          {fmtRupiah(estDailyNetRp, true)}/hari
+                        </strong>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="rounded-lg bg-white border border-emerald-100 p-3 space-y-1">
-                  <div className="text-[11px] font-medium text-gray-500">Biaya Beban (jika PLN)</div>
-                  <div className="text-xl font-bold text-gray-800 tabular-nums leading-tight">
-                    {estMonthlyLoadRp != null ? `${fmtRupiah(estMonthlyLoadRp)}/bln` : 'Rp --'}
+                {/* 3. Estimasi Per Bulan (30 Hari) */}
+                <div className="rounded-lg bg-white border border-emerald-100 p-3.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-gray-500">Estimasi Per Bulan (30 Hari)</div>
+                  <div className="text-xl font-bold text-emerald-700 tabular-nums leading-tight">
+                    {estMonthlySolarRp != null ? `${fmtRupiah(estMonthlySolarRp)}/bln` : 'Rp --'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
-                    {loadWhActual > 0
-                      ? `Sesi ini: ${fmtRupiah(loadCostActualRp)}${
-                          estMonthlyNetRp != null
-                            ? ` • Net/bln ${fmtRupiah(estMonthlyNetRp, true)}`
-                            : ''
-                        }`
-                      : 'Estimasi 24 jam × 30 hari'}
+                    {estMonthlySolarKwh != null
+                      ? `Solar: ${fmtNum(estMonthlySolarKwh)} kWh/bln · ~${fmtRupiah(estYearlySolarRp)}/thn`
+                      : 'Menunggu data INA219'}
+                  </div>
+                  <div className="pt-1.5 border-t border-gray-100 text-[11px] text-gray-600 space-y-0.5 tabular-nums">
+                    <div>
+                      Biaya Beban PLN:{' '}
+                      <strong>{estMonthlyLoadRp != null ? `${fmtRupiah(estMonthlyLoadRp)}/bln` : 'Rp --'}</strong>
+                      {estMonthlyLoadKwh != null ? ` (${fmtNum(estMonthlyLoadKwh)} kWh)` : ''}
+                    </div>
+                    {estMonthlyNetRp != null && (
+                      <div>
+                        Selisih / Bulan:{' '}
+                        <strong className={estMonthlyNetRp >= 0 ? 'text-emerald-700' : 'text-red-600'}>
+                          {fmtRupiah(estMonthlyNetRp, true)}/bln
+                        </strong>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
-
-              {hasInaSolar && solarWhActual > 0 && loadWhActual > 0 && (
-                <div className="text-[11px] text-emerald-900/80 tabular-nums">
-                  Selisih nilai sesi/hari ini:{' '}
-                  <strong className={netSavedActualRp >= 0 ? 'text-emerald-700' : 'text-red-600'}>
-                    {fmtRupiah(netSavedActualRp, true)}
-                  </strong>{' '}
-                  (Solar {fmtRupiah(solarSavedActualRp)} &minus; Beban {fmtRupiah(loadCostActualRp)})
-                </div>
-              )}
             </div>
 
             <div className="space-y-3">
