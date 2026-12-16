@@ -349,10 +349,27 @@ export default function Dashboard() {
     return Math.round((readings.reduce((sum, v) => sum + v, 0) / readings.length) * 10) / 10;
   };
 
+  // Batas tanah mengikuti pengaturan greenhouse alat yang sedang ditampilkan (bisa berubah menurut tanaman)
+  const [soilLimits, setSoilLimits] = useState({ dry: 30, wet: 75 });
+  const limitsDeviceId = sensorData[0]?.device_id;
+  useEffect(() => {
+    if (!limitsDeviceId) return;
+    let cancelled = false;
+    fetch(`/api/gh/config?device_id=${encodeURIComponent(limitsDeviceId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (!cancelled && j?.config) setSoilLimits({ dry: j.config.soil_dry_min, wet: j.config.soil_wet_max });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [limitsDeviceId, active]);
+
   const getSoilStatus = (moisture?: number) => {
     if (moisture == null) return { label: 'No data', color: 'text-gray-500' };
-    if (moisture < 30) return { label: 'Dry • Needs watering', color: 'text-red-600' };
-    if (moisture > 75) return { label: 'Wet', color: 'text-blue-600' };
+    if (moisture < soilLimits.dry) return { label: 'Dry • Needs watering', color: 'text-red-600' };
+    if (moisture > soilLimits.wet) return { label: 'Wet', color: 'text-blue-600' };
     return { label: 'Optimal', color: 'text-green-600' };
   };
 

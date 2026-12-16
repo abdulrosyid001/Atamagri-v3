@@ -43,6 +43,7 @@ import type { CloudGreenhouseConfig } from '../../pages/api/gh/config';
 import AiPumpPanel from './AiPumpPanel';
 import { AlertList } from './AiPumpInsights';
 import GreenhouseProfileSettings from './GreenhouseProfileSettings';
+import { plantLabel } from '../../lib/gh-plant-profile';
 import { DEFAULT_LIMITS, assessSoil, buildAlerts } from '../../lib/gh-pump-logic';
 
 interface SensorRecord {
@@ -1181,6 +1182,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               <span className="inline-flex items-center gap-2 text-xs font-medium text-gray-500 tabular-nums">
                 <span className="w-3 h-2 rounded-sm bg-green-600/25 border border-green-600/45" />
                 Ideal {config.soil_dry_min}% - {config.soil_wet_max}%
+                {plantLabel(config) && ` untuk ${plantLabel(config)}`}
               </span>
             </div>
 
@@ -2103,6 +2105,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
           <GreenhouseProfileSettings
             draft={draft}
+            saved={config}
             onChange={(patch) => {
               setDraft({ ...draft, ...patch });
               setDirty(true);

@@ -1,9 +1,20 @@
 import React from 'react';
 import type { CloudGreenhouseConfig } from '../../pages/api/gh/config';
 import { GROWTH_STAGES } from '../../lib/gh-pump-logic';
+import {
+  CROP_NAMES,
+  PLANT_NUMBER_LABELS,
+  plantInfoPatch,
+  plantLabel,
+  resolvePlantProfile,
+  sameNumbers,
+} from '../../lib/gh-plant-profile';
+import type { PlantInfo } from '../../lib/gh-plant-profile';
 
 interface Props {
   draft: CloudGreenhouseConfig;
+  /** Pengaturan yang tersimpan, untuk menunjukkan angka mana yang berubah */
+  saved: CloudGreenhouseConfig;
   onChange: (patch: Partial<CloudGreenhouseConfig>) => void;
 }
 
@@ -15,7 +26,9 @@ const card = 'rounded-xl bg-white border border-gray-200 shadow p-5 space-y-4';
 type NumKey = 'pump_max_auto_min' | 'pump_max_manual_min' | 'pump_cooldown_min' | 'pump_flow_lpm';
 
 /** Profil tanaman, batas pompa, dan penentu keputusan. Semuanya diproses di server, bukan di ESP32. */
-export default function GreenhouseProfileSettings({ draft, onChange }: Props) {
+export default function GreenhouseProfileSettings({ draft, saved, onChange }: Props) {
+  const profile = resolvePlantProfile(draft);
+  const setPlant = (patch: PlantInfo) => onChange(plantInfoPatch(draft, patch));
   const numberField = (key: NumKey, label: string, min: number, max: number, step = 1) => (
     <div className="space-y-1">
       <label htmlFor={`cfg-${key}`} className={labelCls}>{label}</label>
@@ -56,19 +69,25 @@ export default function GreenhouseProfileSettings({ draft, onChange }: Props) {
             <label htmlFor="cfg-crop" className={labelCls}>Jenis Tanaman</label>
             <input
               id="cfg-crop"
+              list="gh-crops"
               maxLength={60}
               placeholder="mis. Melon"
               value={draft.crop_type || ''}
-              onChange={(e) => onChange({ crop_type: e.target.value })}
+              onChange={(e) => setPlant({ crop_type: e.target.value })}
               className={input}
             />
+            <datalist id="gh-crops">
+              {CROP_NAMES.map((c) => (
+                <option key={c} value={c} />
+              ))}
+            </datalist>
           </div>
           <div className="space-y-1">
             <label htmlFor="cfg-stage" className={labelCls}>Fase</label>
             <select
               id="cfg-stage"
               value={draft.growth_stage || ''}
-              onChange={(e) => onChange({ growth_stage: e.target.value })}
+              onChange={(e) => setPlant({ growth_stage: e.target.value })}
               className={input}
             >
               <option value="">Belum diisi</option>
@@ -84,10 +103,49 @@ export default function GreenhouseProfileSettings({ draft, onChange }: Props) {
               maxLength={60}
               placeholder="mis. Cocopeat dan sekam"
               value={draft.growing_medium || ''}
-              onChange={(e) => onChange({ growing_medium: e.target.value })}
+              onChange={(e) => setPlant({ growing_medium: e.target.value })}
               className={input}
             />
           </div>
+          {draft.crop_type && !profile && (
+            <p role="status" className="col-span-2 text-sm text-amber-600">
+              Belum ada profil untuk {draft.crop_type}. Angka tidak diubah, silakan isi sendiri.
+            </p>
+          )}
+          {profile && (
+            <div role="status" className="col-span-2 rounded-lg bg-green-50 p-4 space-y-3">
+              <p className="text-sm font-semibold text-gray-800">Angka untuk {plantLabel(draft)}</p>
+              <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                {PLANT_NUMBER_LABELS.map(({ key, label, unit }) => (
+                  <div key={key}>
+                    <dt className="text-xs text-gray-500">{label}</dt>
+                    <dd className="text-sm font-semibold text-gray-800 tabular-nums">
+                      {profile.numbers[key]}{unit}
+                      {saved[key] !== profile.numbers[key] && (
+                        <span className="block text-xs font-normal text-gray-500">sebelumnya {saved[key]}{unit}</span>
+                      )}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              {sameNumbers(draft, profile.numbers) ? (
+                <p className="text-xs text-gray-500">
+                  {sameNumbers(saved, profile.numbers)
+                    ? 'Angka ini sedang dipakai.'
+                    : 'Sudah diisikan ke form. Tekan Simpan Pengaturan agar dipakai.'}{' '}
+                  Ini titik awal, sesuaikan dengan kondisi tanaman Anda.
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onChange(profile.numbers)}
+                  className="h-10 px-3.5 rounded-lg bg-white border border-gray-200 text-sm font-semibold text-green-600 hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600"
+                >
+                  Pakai angka ini
+                </button>
+              )}
+            </div>
+          )}
           {coordField('latitude', 'Lintang (opsional)', 90)}
           {coordField('longitude', 'Bujur (opsional)', 180)}
           <p className="col-span-2 text-xs text-gray-500">
