@@ -2,6 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
 import { ref, get, update } from 'firebase/database';
 import { getDefaultCloudConfig } from './config';
+import { enforcePumpLimit } from '../../../lib/gh-pump-ai';
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   res.setHeader('Cache-Control', 'no-store');
@@ -24,7 +25,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     try {
       const snap = await get(configRef);
       const defaults = getDefaultCloudConfig(deviceId);
-      const cfg = snap.exists() ? { ...defaults, ...snap.val() } : defaults;
+      // Alat mengecek perintah tiap beberapa detik, jadi batas waktu pompa diperiksa juga di sini
+      const current = snap.exists() ? await enforcePumpLimit(db, deviceId, snap.val()) : null;
+      const cfg = { ...defaults, ...(current || {}) };
       return res.status(200).json({
         success: true,
         device_id: deviceId,

@@ -1,6 +1,9 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
-import { ref, get, set } from 'firebase/database';
+import { ref, get } from 'firebase/database';
+import { mutateConfig, requestDecisionSoon } from '../../../lib/gh-pump-ai';
+import { AiStrategy, DEFAULT_LIMITS, GROWTH_STAGES, clamp } from '../../../lib/gh-pump-logic';
+
 
 export interface CloudGreenhouseConfig {
   device_id: string;
@@ -34,6 +37,21 @@ export interface CloudGreenhouseConfig {
   /** 'local' = relay diatur alat sendiri; 'manual' / 'ai' = dikendalikan dari web (tab AI Pompa) */
   pump_mode: 'local' | 'manual' | 'ai';
   pump_on: boolean;
+  /** Waktu pompa wajib mati (epoch ms), diisi server saat pompa dinyalakan dari web/AI */
+  pump_until?: number | null;
+  pump_max_auto_min: number;
+  pump_max_manual_min: number;
+  pump_cooldown_min: number;
+  /** Debit pompa liter/menit, 0 = tidak diketahui */
+  pump_flow_lpm: number;
+  /** Penentu keputusan mode otomatis */
+  ai_strategy: AiStrategy;
+  crop_type: string;
+  growth_stage: string;
+  growing_medium: string;
+  /** Koordinat untuk prakiraan cuaca, null = tidak dipakai */
+  latitude: number | null;
+  longitude: number | null;
   version: number;
   updated_at: string;
 }
@@ -66,15 +84,29 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
     label_5: 'Soil Sensor 5',
     pump_mode: 'local',
     pump_on: false,
+    ...DEFAULT_LIMITS,
+    pump_flow_lpm: 0,
+    ai_strategy: 'llm',
+    crop_type: '',
+    growth_stage: '',
+    growing_medium: '',
+    latitude: null,
+    longitude: null,
     version: 1,
     updated_at: new Date().toISOString(),
   };
 }
 
-function clamp(val: unknown, min: number, max: number, fallback: number): number {
-  const n = Number(val);
-  if (isNaN(n)) return fallback;
-  return Math.min(Math.max(n, min), max);
+/** undefined = tidak dikirim (pakai nilai lama), null/'' = dikosongkan */
+function coord(v: unknown, limit: number, fallback: number | null): number | null {
+  if (v === undefined) return fallback;
+  if (v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && Math.abs(n) <= limit ? n : fallback;
+}
+
+function text(v: unknown, fallback: string): string {
+  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 60) : fallback;
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -106,18 +138,12 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
   if (req.method === 'POST' || req.method === 'PUT') {
     try {
-      const snap = await get(configRef);
-      const current: CloudGreenhouseConfig = snap.exists()
-        ? { ...getDefaultCloudConfig(deviceId), ...snap.val() }
-        : getDefaultCloudConfig(deviceId);
-
       const b = req.body || {};
-      const next: CloudGreenhouseConfig = {
-        device_id: deviceId,
+      // Field perintah pompa (pump_mode, pump_on, pump_until) & fetch_now sengaja tidak ikut ditulis:
+      // hanya diubah lewat /api/gh/pump, AI, dan /api/gh/fetch-now
+      const buildNext = (current: CloudGreenhouseConfig) => ({
         send_interval_ms: clamp(b.send_interval_ms, 5000, 3600000, current.send_interval_ms),
         web_refresh_sec: Math.round(clamp(b.web_refresh_sec, 5, 300, current.web_refresh_sec ?? 10)),
-        fetch_now_seq: current.fetch_now_seq ?? 0,
-        ...(current.fetch_now_at ? { fetch_now_at: current.fetch_now_at } : {}),
         dry_1: clamp(b.dry_1, 0, 4095, current.dry_1),
         wet_1: clamp(b.wet_1, 0, 4095, current.wet_1),
         dry_2: clamp(b.dry_2, 0, 4095, current.dry_2),
@@ -138,15 +164,32 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         label_3: typeof b.label_3 === 'string' && b.label_3.trim() ? b.label_3.trim() : current.label_3,
         label_4: typeof b.label_4 === 'string' && b.label_4.trim() ? b.label_4.trim() : current.label_4,
         label_5: typeof b.label_5 === 'string' && b.label_5.trim() ? b.label_5.trim() : current.label_5,
-        // Mode & status pompa hanya diubah lewat /api/gh/pump dan AI, bukan dari form Pengaturan
-        pump_mode: current.pump_mode,
-        pump_on: current.pump_on,
+        pump_max_auto_min: Math.round(clamp(b.pump_max_auto_min, 1, 60, current.pump_max_auto_min)),
+        pump_max_manual_min: Math.round(clamp(b.pump_max_manual_min, 1, 120, current.pump_max_manual_min)),
+        pump_cooldown_min: Math.round(clamp(b.pump_cooldown_min, 0, 240, current.pump_cooldown_min)),
+        pump_flow_lpm: clamp(b.pump_flow_lpm, 0, 1000, current.pump_flow_lpm),
+        ai_strategy: b.ai_strategy === 'rule' || b.ai_strategy === 'llm' ? b.ai_strategy : current.ai_strategy,
+        crop_type: text(b.crop_type, current.crop_type),
+        growth_stage:
+          b.growth_stage === '' || (GROWTH_STAGES as readonly string[]).includes(b.growth_stage) ? b.growth_stage : current.growth_stage,
+        growing_medium: text(b.growing_medium, current.growing_medium),
+        latitude: coord(b.latitude, 90, current.latitude),
+        longitude: coord(b.longitude, 180, current.longitude),
         version: (current.version || 0) + 1,
         updated_at: new Date().toISOString(),
-      };
+      });
 
-      await set(configRef, next);
-      return res.status(200).json({ success: true, config: next });
+      const defaults = getDefaultCloudConfig(deviceId);
+      const stored = (await get(configRef)).val() || {};
+      const preview = buildNext({ ...defaults, ...stored });
+      if (preview.soil_dry_min >= preview.soil_wet_max) {
+        return res.status(400).json({ success: false, error: 'Tanah Min harus lebih kecil dari Tanah Max' });
+      }
+
+      const { config } = await mutateConfig(db, deviceId, (cur) => buildNext({ ...defaults, ...cur }));
+      // Batas atau kalibrasi baru: nilai ulang tanpa menunggu jadwal lama
+      await requestDecisionSoon(db, deviceId);
+      return res.status(200).json({ success: true, config: { ...defaults, ...config } });
     } catch (error: any) {
       return res.status(500).json({ success: false, error: error.message });
     }

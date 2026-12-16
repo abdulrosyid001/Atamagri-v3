@@ -13,19 +13,22 @@ import {
 } from 'lucide-react';
 import type { CloudGreenhouseConfig } from '../../pages/api/gh/config';
 import type { PumpDecision } from '../../lib/gh-pump-ai';
+import { assessSoil, buildAlerts, irrigationIneffective } from '../../lib/gh-pump-logic';
+import type { IrrigationEvent } from '../../lib/gh-pump-logic';
+import { AlertList, EvaluationSection, IrrigationSection } from './AiPumpInsights';
 
 interface Props {
   deviceId: string;
   config: CloudGreenhouseConfig;
   /** Data sensor terbaru dari alat (relay_on, config_version, dst.) */
-  latest: { relay_on?: boolean; config_version?: number; received_at?: string } | null;
+  latest: { relay_on?: boolean; config_version?: number; received_at?: string; [k: string]: any } | null;
   isOnline: boolean;
   /** Muat ulang config & data setelah mode/perintah pompa berubah */
   onChanged: () => void;
   notify: (ok: boolean, text: string) => void;
 }
 
-/** Analisis otomatis dari halaman jika keputusan terakhir lebih tua dari ini (mode AI) */
+/** Jeda minimal halaman ini memicu analisis otomatis; jadwal sebenarnya ditentukan server */
 const PAGE_AUTO_RUN_MS = 10 * 60 * 1000;
 
 const fmtNum = (v?: number | null) => {
@@ -60,6 +63,7 @@ const sourceLabel = (d: PumpDecision) =>
 export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChanged, notify }: Props) {
   const [aiLatest, setAiLatest] = useState<PumpDecision | null>(null);
   const [log, setLog] = useState<PumpDecision[]>([]);
+  const [irrigations, setIrrigations] = useState<IrrigationEvent[]>([]);
   const [aiConfigured, setAiConfigured] = useState(true);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
@@ -71,6 +75,19 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
   const commandOn = !!config.pump_on;
   const relayOn = latest?.relay_on;
   const synced = latest?.config_version != null && latest.config_version >= config.version;
+  const health = assessSoil(latest, config);
+  const receivedMs = latest?.received_at ? new Date(latest.received_at).getTime() : NaN;
+  const alerts = buildAlerts({
+    reading: latest,
+    cfg: config,
+    health,
+    dataAgeMs: isNaN(receivedMs) ? Infinity : Date.now() - receivedMs,
+    ineffective: irrigationIneffective(irrigations, health.avg, Date.now()),
+  });
+  const minutesLeft =
+    mode !== 'local' && commandOn && config.pump_until
+      ? Math.max(0, Math.ceil((config.pump_until - Date.now()) / 60000))
+      : null;
 
   const loadAi = useCallback(async () => {
     try {
@@ -79,6 +96,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
       const j = await res.json();
       setAiLatest(j.latest || null);
       setLog(j.log || []);
+      setIrrigations(j.irrigations || []);
       setAiConfigured(j.ai_configured !== false);
     } catch {
       /* banner error koneksi sudah ditangani halaman utama */
@@ -94,18 +112,20 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
   }, [loadAi]);
 
   const runAnalysis = useCallback(
-    async (silent = false) => {
+    async (auto = false) => {
       setRunning(true);
       try {
         const res = await fetch('/api/gh/ai-decision', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ device_id: deviceId }),
+          body: JSON.stringify({ device_id: deviceId, ...(auto ? { auto: true } : {}) }),
         });
         const j = await res.json();
         if (!res.ok || !j.success) throw new Error(j.error || 'Analisis gagal');
-        const d: PumpDecision = j.decision;
-        if (!silent) {
+        const d: PumpDecision | null = j.decision;
+        if (!auto && !d) {
+          notify(false, 'Analisis lain sedang berjalan, tunggu sebentar');
+        } else if (!auto && d) {
           notify(
             true,
             d.applied
@@ -116,7 +136,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
         await loadAi();
         onChanged();
       } catch (e: any) {
-        if (!silent) notify(false, e.message || 'Analisis AI gagal');
+        if (!auto) notify(false, e.message || 'Analisis AI gagal');
       } finally {
         setRunning(false);
       }
@@ -124,16 +144,16 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
     [deviceId, loadAi, notify, onChanged]
   );
 
-  // Mode AI: jalankan analisis dari halaman bila keputusan terakhir sudah > 10 menit
+  // Mode AI: cadangan bila data masuk tidak memicu keputusan. Server melewati jika belum waktunya.
   useEffect(() => {
-    if (loading || mode !== 'ai' || running) return;
+    if (loading || mode !== 'ai' || running || !isOnline) return;
     const lastMs = aiLatest?.created_at ? new Date(aiLatest.created_at).getTime() : 0;
-    const due = Date.now() - lastMs >= PAGE_AUTO_RUN_MS;
+    const due = Date.now() - lastMs >= Math.max(PAGE_AUTO_RUN_MS, (aiLatest?.next_check_min || 0) * 60000);
     if (due && Date.now() - autoRunAt.current >= PAGE_AUTO_RUN_MS) {
       autoRunAt.current = Date.now();
       runAnalysis(true);
     }
-  }, [loading, mode, running, aiLatest, runAnalysis]);
+  }, [loading, mode, running, isOnline, aiLatest, runAnalysis]);
 
   const sendPump = async (body: { mode?: 'manual' | 'ai'; on?: boolean }, okText: string) => {
     setBusy(true);
@@ -147,6 +167,8 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
       if (!res.ok || !j.success) throw new Error(j.error || 'Gagal mengubah pompa');
       notify(true, okText);
       onChanged();
+      // Nilai kondisi langsung begitu mode otomatis dipilih
+      if (body.mode === 'ai' && isOnline) runAnalysis(true);
     } catch (e: any) {
       notify(false, e.message || 'Gagal mengubah pompa');
     } finally {
@@ -159,10 +181,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
     const on = log.filter((d) => d.action === 'ON').length;
     const applied = log.filter((d) => d.applied).length;
     const fromAi = log.filter((d) => d.source === 'ai').length;
-    const avgConf = log.length
-      ? Math.round((log.reduce((a, d) => a + (d.confidence || 0), 0) / log.length) * 100)
-      : 0;
-    return { total: log.length, on, off: log.length - on, applied, fromAi, avgConf };
+    return { total: log.length, on, off: log.length - on, applied, fromAi };
   })();
 
   const card = 'rounded-xl bg-white border border-gray-200 shadow';
@@ -184,6 +203,8 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
           </span>
         </div>
       )}
+
+      <AlertList alerts={alerts} />
 
       {/* 1. Pompa: status + mode + kendali */}
       <section className={card} aria-labelledby="pump-title">
@@ -209,6 +230,11 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                 </span>
                 {' · '}data {fmtTime(latest?.received_at)}
               </div>
+              {minutesLeft != null && (
+                <div className="text-xs text-gray-800 font-medium mt-0.5 tabular-nums">
+                  {minutesLeft > 0 ? `Mati otomatis dalam ${minutesLeft} menit` : 'Batas waktu habis, menunggu alat mematikan pompa'}
+                </div>
+              )}
             </div>
           </div>
 
@@ -272,11 +298,16 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
 
           <p className={`text-sm ${muted}`}>
             {mode === 'manual'
-              ? 'Anda yang menyalakan/mematikan pompa. AI tetap memberi saran di bawah.'
+              ? `Anda yang menyalakan/mematikan pompa, maksimal ${config.pump_max_manual_min} menit sekali menyala.`
               : mode === 'ai'
-              ? 'AI menyalakan/mematikan pompa sendiri tiap 10 menit. Klik Nyalakan/Matikan untuk ambil alih ke Manual.'
+              ? `${config.ai_strategy === 'rule' ? 'Aturan batas tanah' : 'AI'} mengatur pompa, maksimal ${config.pump_max_auto_min} menit sekali siram. Klik Nyalakan/Matikan untuk ambil alih ke Manual.`
               : 'Pompa saat ini diatur alat. Klik Nyalakan/Matikan atau pilih mode di atas untuk mengendalikannya dari web.'}
           </p>
+          {mode !== 'local' && (
+            <p className={`text-xs ${muted}`}>
+              Batas waktu ini dikirim dari server, jadi tidak bekerja saat alat kehilangan internet.
+            </p>
+          )}
 
           {mode !== 'local' && (
             <div className={`flex items-center gap-2 text-xs ${synced ? 'text-green-700' : 'text-amber-600'}`}>
@@ -334,16 +365,32 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                 />
                 <span className="text-lg font-bold text-gray-800">
                   Pompa sebaiknya {aiLatest.action === 'ON' ? 'menyala' : 'mati'}
+                  {aiLatest.action === 'ON' && aiLatest.duration_min ? ` ${aiLatest.duration_min} menit` : ''}
                 </span>
+                {aiLatest.urgency && (
+                  <span
+                    className={`text-xs font-semibold px-2 py-0.5 rounded-md ${
+                      aiLatest.urgency === 'tinggi'
+                        ? 'bg-red-50 text-red-600'
+                        : aiLatest.urgency === 'sedang'
+                        ? 'bg-amber-50 text-amber-600'
+                        : 'bg-gray-100 text-gray-500'
+                    }`}
+                  >
+                    Urgensi {aiLatest.urgency}
+                  </span>
+                )}
               </div>
               <p className="text-sm text-gray-800 leading-relaxed">{fmtDecimalsInText(aiLatest.reason)}</p>
               <p className={`text-xs ${muted}`}>
-                {sourceLabel(aiLatest)} · keyakinan {pct(aiLatest.confidence)} ·{' '}
+                {sourceLabel(aiLatest)}
+                {aiLatest.source === 'ai' ? ` · keyakinan menurut AI ${pct(aiLatest.confidence)}` : ''} ·{' '}
                 {aiLatest.applied
                   ? 'dikirim ke pompa'
                   : aiLatest.mode === 'ai'
                   ? 'tidak ada perubahan'
                   : 'saran saja'}
+                {aiLatest.mode === 'ai' && aiLatest.next_check_min ? ` · cek lagi ${aiLatest.next_check_min} menit kemudian` : ''}
               </p>
 
               <dl className="grid grid-cols-4 pt-2">
@@ -359,6 +406,11 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                   </div>
                 ))}
               </dl>
+              {aiLatest.inputs?.sensors_total != null && aiLatest.inputs.sensors_ok !== aiLatest.inputs.sensors_total && (
+                <p className="text-xs text-amber-600">
+                  Rata-rata tanah dihitung dari {aiLatest.inputs.sensors_ok} dari {aiLatest.inputs.sensors_total} sensor. Sensor bermasalah tidak dipakai.
+                </p>
+              )}
             </div>
 
             {/* Rangkuman */}
@@ -390,6 +442,8 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
         )}
       </section>
 
+      <IrrigationSection events={irrigations} flowLpm={config.pump_flow_lpm} />
+
       {/* 3. Riwayat & rangkuman decision making */}
       <section className={card} aria-labelledby="log-title">
         <div className="px-5 sm:px-6 pt-5 pb-3">
@@ -398,7 +452,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
           </h2>
           <p className={`text-xs ${muted} mt-0.5`}>
             {stats.total
-              ? `${stats.total} keputusan terakhir · ${stats.on} ON, ${stats.off} OFF · ${stats.applied} dikirim ke pompa · keyakinan rata-rata ${stats.avgConf}% · ${stats.fromAi} dari model AI`
+              ? `${stats.total} keputusan terakhir · ${stats.on} ON, ${stats.off} OFF · ${stats.applied} dikirim ke pompa · ${stats.fromAi} dari model AI`
               : 'Belum ada riwayat keputusan.'}
           </p>
         </div>
@@ -440,6 +494,8 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
           </>
         )}
       </section>
+
+      <EvaluationSection deviceId={deviceId} />
     </div>
   );
 }

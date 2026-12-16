@@ -1,12 +1,21 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
-import { ref, get, update } from 'firebase/database';
-import { deviceKey } from '../../../lib/gh-pump-ai';
+import { ref, get } from 'firebase/database';
+import {
+  deviceKey,
+  enforcePumpLimit,
+  mutateConfig,
+  pumpOffPatch,
+  pumpOnPatch,
+  requestDecisionSoon,
+} from '../../../lib/gh-pump-ai';
+import { DEFAULT_LIMITS, clamp } from '../../../lib/gh-pump-logic';
 
 /**
  * Kontrol pompa dari web.
- * GET  ?device_id=...                -> { pump_mode, pump_on, version }
+ * GET  ?device_id=...                -> { pump_mode, pump_on, pump_until, version }
  * POST { device_id, mode?, on? }     -> mode: 'manual' | 'ai'; on: boolean (hanya mode manual)
+ * Pompa yang dinyalakan selalu punya batas waktu (pump_until).
  * Setiap perubahan menaikkan version config agar ESP32 menerapkannya di kiriman data berikutnya.
  */
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -21,10 +30,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
   try {
     const snap = await get(cfgRef);
-    const cur = snap.exists() ? snap.val() : {};
+    const cur = snap.exists() ? await enforcePumpLimit(db, deviceId, snap.val()) : {};
     const state = {
       pump_mode: cur.pump_mode === 'ai' || cur.pump_mode === 'manual' ? cur.pump_mode : 'local',
       pump_on: !!cur.pump_on,
+      pump_until: cur.pump_until || null,
       version: cur.version || 1,
     };
 
@@ -38,13 +48,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
 
     const b = req.body || {};
-    const next: Record<string, any> = {};
 
     if (b.mode !== undefined) {
       if (b.mode !== 'manual' && b.mode !== 'ai' && b.mode !== 'local') {
         return res.status(400).json({ success: false, error: "mode harus 'manual', 'ai', atau 'local'" });
       }
-      next.pump_mode = b.mode;
     }
     if (b.on !== undefined) {
       // Jika user menekan ON/OFF langsung tanpa memilih mode, otomatis alihkan ke mode Manual
@@ -54,25 +62,38 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           error: 'Pompa hanya bisa dinyalakan/dimatikan langsung dalam mode Manual',
         });
       }
-      next.pump_mode = 'manual';
-      next.pump_on = !!b.on;
     }
-    if (!Object.keys(next).length) {
+    if (b.mode === undefined && b.on === undefined) {
       return res.status(400).json({ success: false, error: 'Tidak ada perubahan (kirim mode atau on)' });
     }
-    // Saat pertama memilih mode, pastikan pump_on ikut tersimpan
-    if (next.pump_on === undefined && cur.pump_on === undefined) next.pump_on = false;
 
-    next.version = (cur.version || 0) + 1;
-    next.updated_at = new Date().toISOString();
-    if (!snap.exists()) next.device_id = deviceId;
+    const { config } = await mutateConfig(db, deviceId, (c) => {
+      const maxAuto = clamp(c.pump_max_auto_min, 1, 60, DEFAULT_LIMITS.pump_max_auto_min);
+      const maxManual = clamp(c.pump_max_manual_min, 1, 120, DEFAULT_LIMITS.pump_max_manual_min);
+      if (b.on !== undefined) {
+        return { pump_mode: 'manual', ...(b.on ? pumpOnPatch(c, maxManual) : pumpOffPatch(c)) };
+      }
+      const patch: Record<string, any> = {
+        pump_mode: b.mode,
+        pump_on: !!c.pump_on,
+        version: (c.version || 0) + 1,
+        updated_at: new Date().toISOString(),
+      };
+      // Pompa yang sedang menyala ikut batas waktu mode otomatis
+      if (b.mode === 'ai' && c.pump_on) {
+        patch.pump_until = Math.min(c.pump_until || Infinity, Date.now() + maxAuto * 60000);
+      }
+      return patch;
+    });
+    // Mode otomatis langsung menilai kondisi, tidak menunggu jadwal keputusan lama
+    if (b.mode === 'ai') await requestDecisionSoon(db, deviceId);
 
-    await update(cfgRef, next);
     return res.status(200).json({
       success: true,
-      pump_mode: next.pump_mode ?? state.pump_mode,
-      pump_on: next.pump_on ?? state.pump_on,
-      version: next.version,
+      pump_mode: config.pump_mode,
+      pump_on: !!config.pump_on,
+      pump_until: config.pump_until || null,
+      version: config.version,
     });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message });

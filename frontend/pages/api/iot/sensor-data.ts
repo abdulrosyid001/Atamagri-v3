@@ -1,7 +1,11 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
 import { ref, push, serverTimestamp, get, query, orderByChild, limitToLast } from 'firebase/database';
-import { AI_MIN_INTERVAL_MS, deviceKey, runPumpDecision } from '../../../lib/gh-pump-ai';
+import { processTelemetry, runPumpDecision } from '../../../lib/gh-pump-ai';
+import { vercelWaitUntil } from '../../../lib/wait-until';
+
+// Keputusan AI boleh selesai setelah balasan ke ESP32 terkirim
+export const config = { maxDuration: 30 };
 
 interface SensorData {
   device_id: string;
@@ -226,17 +230,19 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
     const sensorDataRef = ref(db, 'sensor_data');
     const newDataRef = await push(sensorDataRef, sensorRecord);
 
-    // Mode AI pompa: jalankan decision making paling cepat tiap 10 menit, dipicu data yang masuk.
-    // Dibatasi 4 detik agar balasan tetap di bawah timeout HTTP firmware (8 detik).
+    // Catat tren & penyiraman, terapkan batas waktu pompa, lalu jalankan keputusan AI bila sudah waktunya.
+    // Di Vercel keputusan berjalan di latar; hasilnya diambil ESP32 pada pengecekan perintah berikutnya.
+    // Di luar Vercel dibatasi 4 detik agar balasan tetap di bawah timeout HTTP firmware (8 detik).
     try {
-      const gk = deviceKey(data.device_id);
-      const modeSnap = await get(ref(db, `greenhouse_config/${gk}/pump_mode`));
-      if (modeSnap.val() === 'ai') {
-        const lastSnap = await get(ref(db, `greenhouse_ai/${gk}/latest/created_at`));
-        const lastMs = lastSnap.exists() ? new Date(lastSnap.val()).getTime() : 0;
-        if (!lastMs || Date.now() - lastMs >= AI_MIN_INTERVAL_MS) {
-          await runPumpDecision(db, data.device_id, { timeoutMs: 4000 });
-        }
+      const { decisionDue } = await processTelemetry(db, data.device_id, sensorRecord);
+      if (decisionDue) {
+        const run = (timeoutMs: number) =>
+          runPumpDecision(db, data.device_id, { timeoutMs, force: false }).catch((e) => {
+            console.warn('AI pump decision failed:', e?.message);
+          });
+        const waitUntil = vercelWaitUntil();
+        if (waitUntil) waitUntil(run(20000));
+        else await run(4000);
       }
     } catch (aiErr) {
       console.warn('AI pump decision skipped:', aiErr);

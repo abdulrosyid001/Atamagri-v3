@@ -41,6 +41,9 @@ import {
 } from 'recharts';
 import type { CloudGreenhouseConfig } from '../../pages/api/gh/config';
 import AiPumpPanel from './AiPumpPanel';
+import { AlertList } from './AiPumpInsights';
+import GreenhouseProfileSettings from './GreenhouseProfileSettings';
+import { DEFAULT_LIMITS, assessSoil, buildAlerts } from '../../lib/gh-pump-logic';
 
 interface SensorRecord {
   id: string;
@@ -114,6 +117,14 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   label_5: 'Soil Sensor 5',
   pump_mode: 'local',
   pump_on: false,
+  ...DEFAULT_LIMITS,
+  pump_flow_lpm: 0,
+  ai_strategy: 'llm',
+  crop_type: '',
+  growth_stage: '',
+  growing_medium: '',
+  latitude: null,
+  longitude: null,
   version: 1,
   updated_at: '',
 };
@@ -443,21 +454,13 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
     return diff < Math.max(config.send_interval_ms * 3, 90000);
   })();
 
-  const computeAvg = (r?: SensorRecord | null) => {
-    if (!r) return undefined;
-    if (r.soil_moisture != null && Number.isFinite(r.soil_moisture)) return round2(r.soil_moisture);
-    const vals = [
-      r.soil_moisture_1,
-      r.soil_moisture_2,
-      r.soil_moisture_3,
-      r.soil_moisture_4,
-      r.soil_moisture_5,
-    ].filter(
-      (v): v is number => typeof v === 'number' && !isNaN(v)
-    );
-    if (!vals.length) return undefined;
-    return round2(vals.reduce((a, b) => a + b, 0) / vals.length);
-  };
+  // Rata-rata hanya dari sensor yang layak, sama dengan yang dipakai AI
+  const computeAvg = (r?: SensorRecord | null) => (r ? assessSoil(r, config).avg : undefined);
+  const soilHealth = assessSoil(latest, config);
+  const soilProblems = Object.fromEntries(soilHealth.sensors.map((s) => [s.index, s.problem]));
+  const sensorAlerts = latest
+    ? buildAlerts({ reading: latest, cfg: config, health: soilHealth, dataAgeMs: 0 }).filter((a) => a.code.startsWith('soil'))
+    : [];
 
   const soilStatus = (v?: number) => {
     if (v == null) {
@@ -542,6 +545,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
         ...prev,
         pump_mode: j.pump_mode || 'manual',
         pump_on: !!j.pump_on,
+        pump_until: j.pump_until ?? null,
         version: j.version ?? prev.version,
       }));
       notify(true, on ? 'Perintah: Nyalakan pompa dikirim ke alat' : 'Perintah: Matikan pompa dikirim ke alat');
@@ -555,6 +559,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
   const overallState = (() => {
     if (!latest) return { text: 'Menunggu Data', cls: 'bg-white/15 text-white' };
+    if (latestAvg == null) return { text: 'Periksa Sensor Tanah', cls: 'bg-amber-50 text-amber-600' };
     if (latestAvg != null && latestAvg < config.soil_dry_min) {
       return { text: 'Perlu Siram', cls: 'bg-red-50 text-red-600' };
     }
@@ -934,6 +939,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
         </div>
       ) : activeTab === 'monitor' ? (
         <div className="space-y-6">
+          <AlertList alerts={sensorAlerts} />
           {/* Asymmetric Hero: Live Field Visual (7 col) + Hardware Unit Status (5 col) */}
           <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
             {/* Field Visual Panel */}
@@ -2001,6 +2007,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                 Kalibrasi Sensor Tanah
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
+                Saat sensor kering, tekan Ambil pada Kering. Saat sensor di tanah basah, tekan Ambil pada Basah. Nilai ADC ESP32 ada di rentang 0–4095.{' '}
                 Sensor 4 &amp; 5 masih dummy: nilainya disimpan, tapi baru dipakai setelah firmware ESP32 mendukung sensor tersebut.
               </p>
             </div>
@@ -2026,6 +2033,9 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     </span>
                     <span className="text-xs text-gray-500 tabular-nums whitespace-nowrap shrink-0">ADC {s.adc ?? '--'}</span>
                   </div>
+                  {soilProblems[s.idx] && (
+                    <p className="text-xs text-amber-600">Tidak dipakai AI: {soilProblems[s.idx]}.</p>
+                  )}
                   <div className="space-y-1">
                     <label htmlFor={`dry-${s.idx}`} className="text-xs font-medium text-gray-500">
                       Kering (0%)
@@ -2090,6 +2100,14 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               ))}
             </div>
           </section>
+
+          <GreenhouseProfileSettings
+            draft={draft}
+            onChange={(patch) => {
+              setDraft({ ...draft, ...patch });
+              setDirty(true);
+            }}
+          />
 
           {/* Thresholds & Device Labels */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
