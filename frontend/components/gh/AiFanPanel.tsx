@@ -35,11 +35,71 @@ const fmtTime = (v?: string | number) => {
 const sourceLabel = (d: FanDecision) => (d.source === 'ai' ? 'AI' : d.source === 'safety' ? 'Pengaman' : 'Aturan batas');
 const BY_LABEL: Record<string, string> = { llm: 'AI', rule: 'Aturan batas', manual: 'Manual' };
 
+/** Contoh tampilan untuk kipas simulasi: dibuat relatif terhadap waktu sekarang, tidak disimpan */
+function sampleData(now: number): { latest: FanDecision; log: FanDecision[]; runs: FanRun[] } {
+  const M = 60000;
+  const at = (minAgo: number) => new Date(now - minAgo * M).toISOString();
+  const d = (
+    minAgo: number,
+    action: 'ON' | 'OFF',
+    source: FanDecision['source'],
+    reason: string,
+    inputs: FanDecision['inputs'],
+    extra: Partial<FanDecision> = {}
+  ): FanDecision => ({
+    action,
+    applied: true,
+    source,
+    strategy: 'llm',
+    confidence: 0,
+    duration_min: action === 'ON' ? 15 : 0,
+    next_check_min: 20,
+    urgency: 'sedang',
+    reason,
+    summary: '',
+    recommendations: [],
+    inputs,
+    mode: 'ai',
+    created_at: at(minAgo),
+    ...extra,
+  });
+  const latest = d(
+    3,
+    'ON',
+    'ai',
+    'Suhu naik dari 29,6°C ke 31,5°C dalam 1 jam dan kelembapan udara 78% setelah penyiraman, kipas dinyalakan untuk menurunkan keduanya.',
+    { temperature_C: 31.5, humidity_: 78, light_lux: 18500, soil_avg: 62, pump_on: false },
+    {
+      summary: 'Udara hangat dan lembap setelah penyiraman. Suhu masih di bawah batas 35°C.',
+      recommendations: [
+        'Buka ventilasi atas selama siang hari.',
+        'Tunda penyiraman berikutnya sampai kelembapan udara turun di bawah 75%.',
+      ],
+    }
+  );
+  return {
+    latest,
+    log: [
+      latest,
+      d(65, 'OFF', 'ai', 'Suhu 28,4°C dan kelembapan 69% sudah di bawah batas, kipas dimatikan.', { temperature_C: 28.4, humidity_: 69 }, { urgency: 'rendah' }),
+      d(128, 'ON', 'safety', 'Pengaman aktif: suhu 35,4°C di atas batas 35°C, kipas wajib menyala.', { temperature_C: 35.4, humidity_: 66 }, { urgency: 'tinggi', duration_min: 20 }),
+      d(190, 'OFF', 'ai', 'Udara pagi masih sejuk (27,1°C), kipas belum diperlukan.', { temperature_C: 27.1, humidity_: 74 }, { urgency: 'rendah' }),
+      d(255, 'ON', 'ai', 'Kelembapan udara 86% melewati batas 85% setelah embun pagi, kipas menyala singkat.', { temperature_C: 25.8, humidity_: 86 }, { duration_min: 10 }),
+      d(320, 'OFF', 'rule', 'Suhu dan kelembapan udara sudah di bawah batas.', { temperature_C: 24.9, humidity_: 80 }, { urgency: 'rendah' }),
+    ],
+    runs: [
+      { start: now - 128 * M, end: now - 108 * M, minutes: 20, temp_before: 35.4, temp_after: 32.1, by: 'llm' },
+      { start: now - 255 * M, end: now - 245 * M, minutes: 10, temp_before: 25.8, temp_after: 25.6, by: 'llm' },
+      { start: now - 26 * 60 * M, end: now - 26 * 60 * M + 30 * M, minutes: 30, temp_before: 33.2, temp_after: 30.4, by: 'manual' },
+    ],
+  };
+}
+
 export default function AiFanPanel({ deviceId, config, latest, isOnline, notify }: Props) {
   const [fan, setFan] = useState<FanView>({ mode: 'manual', on: false, until: null });
-  const [aiLatest, setAiLatest] = useState<FanDecision | null>(null);
-  const [log, setLog] = useState<FanDecision[]>([]);
-  const [runs, setRuns] = useState<FanRun[]>([]);
+  const [aiLatestReal, setAiLatest] = useState<FanDecision | null>(null);
+  const [logReal, setLog] = useState<FanDecision[]>([]);
+  const [runsReal, setRuns] = useState<FanRun[]>([]);
   const [aiConfigured, setAiConfigured] = useState(true);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
@@ -111,13 +171,13 @@ export default function AiFanPanel({ deviceId, config, latest, isOnline, notify 
   // Cadangan bila data masuk tidak memicu keputusan. Server melewati jika belum waktunya.
   useEffect(() => {
     if (loading || fan.mode !== 'ai' || running || !isOnline) return;
-    const lastMs = aiLatest?.created_at ? new Date(aiLatest.created_at).getTime() : 0;
-    const due = Date.now() - lastMs >= Math.max(PAGE_AUTO_RUN_MS, (aiLatest?.next_check_min || 0) * 60000);
+    const lastMs = aiLatestReal?.created_at ? new Date(aiLatestReal.created_at).getTime() : 0;
+    const due = Date.now() - lastMs >= Math.max(PAGE_AUTO_RUN_MS, (aiLatestReal?.next_check_min || 0) * 60000);
     if (due && Date.now() - autoRunAt.current >= PAGE_AUTO_RUN_MS) {
       autoRunAt.current = Date.now();
       runAnalysis(true);
     }
-  }, [loading, fan.mode, running, isOnline, aiLatest, runAnalysis]);
+  }, [loading, fan.mode, running, isOnline, aiLatestReal, runAnalysis]);
 
   const sendFan = async (body: { mode?: 'manual' | 'ai'; on?: boolean }, okText: string) => {
     setBusy(true);
@@ -138,6 +198,16 @@ export default function AiFanPanel({ deviceId, config, latest, isOnline, notify 
       setBusy(false);
     }
   };
+
+  // Data contoh hanya tampil selama belum ada keputusan atau riwayat kipas yang asli
+  const demo = !loading && !aiLatestReal && !logReal.length && !runsReal.length;
+  const sample = demo ? sampleData(Date.now()) : null;
+  const aiLatest = sample ? sample.latest : aiLatestReal;
+  const log = sample ? sample.log : logReal;
+  const runs = sample ? sample.runs : runsReal;
+  const demoBadge = demo && (
+    <span className="ml-2 align-middle px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 text-[11px] font-semibold">Contoh</span>
+  );
 
   const card = 'rounded-xl bg-white border border-gray-200 shadow';
   const sectionTitle = 'font-sans text-sm font-semibold text-gray-800';
@@ -253,8 +323,15 @@ export default function AiFanPanel({ deviceId, config, latest, isOnline, notify 
           <div>
             <h2 id="fan-ai-title" className="text-base font-bold text-gray-800">
               Keputusan AI
+              {demoBadge}
             </h2>
-            <p className={`text-xs ${muted}`}>{aiLatest ? `Terakhir ${fmtTime(aiLatest.created_at)}` : 'Belum ada analisis'}</p>
+            <p className={`text-xs ${muted}`}>
+              {demo
+                ? 'Data contoh, diganti hasil asli setelah Analisis pertama'
+                : aiLatest
+                ? `Terakhir ${fmtTime(aiLatest.created_at)}`
+                : 'Belum ada analisis'}
+            </p>
           </div>
           <button
             type="button"
@@ -342,6 +419,7 @@ export default function AiFanPanel({ deviceId, config, latest, isOnline, notify 
         <div className="px-5 sm:px-6 pt-5 pb-3">
           <h2 id="fan-runs-title" className="text-base font-bold text-gray-800">
             Riwayat kipas
+            {demoBadge}
           </h2>
           {!runs.length && <p className={`text-xs ${muted} mt-0.5`}>Belum ada catatan.</p>}
         </div>
@@ -368,6 +446,7 @@ export default function AiFanPanel({ deviceId, config, latest, isOnline, notify 
         <div className="px-5 sm:px-6 pt-5 pb-3">
           <h2 id="fan-log-title" className="text-base font-bold text-gray-800">
             Riwayat keputusan
+            {demoBadge}
           </h2>
           {!log.length && <p className={`text-xs ${muted} mt-0.5`}>Belum ada keputusan.</p>}
         </div>
