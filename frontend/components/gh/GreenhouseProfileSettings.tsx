@@ -23,9 +23,15 @@ const input =
 const labelCls = 'text-xs font-medium text-gray-500';
 const card = 'rounded-xl bg-white border border-gray-200 shadow p-5 space-y-4';
 
-type NumKey = 'pump_max_auto_min' | 'pump_max_manual_min' | 'pump_cooldown_min' | 'pump_flow_lpm';
+type NumKey =
+  | 'pump_max_auto_min'
+  | 'pump_max_manual_min'
+  | 'pump_cooldown_min'
+  | 'pump_flow_lpm'
+  | 'fan_max_auto_min'
+  | 'fan_max_manual_min';
 
-/** Profil tanaman, batas pompa, dan penentu keputusan. Semuanya diproses di server, bukan di ESP32. */
+/** Profil tanaman, batas pompa & kipas, dan penentu keputusan. Semuanya diproses di server, bukan di ESP32. */
 export default function GreenhouseProfileSettings({ draft, saved, onChange }: Props) {
   const profile = resolvePlantProfile(draft);
   const setPlant = (patch: PlantInfo) => onChange(plantInfoPatch(draft, patch));
@@ -132,8 +138,7 @@ export default function GreenhouseProfileSettings({ draft, saved, onChange }: Pr
                 <p className="text-xs text-gray-500">
                   {sameNumbers(saved, profile.numbers)
                     ? 'Angka ini sedang dipakai.'
-                    : 'Sudah diisikan ke form. Tekan Simpan Pengaturan agar dipakai.'}{' '}
-                  Ini titik awal, sesuaikan dengan kondisi tanaman Anda.
+                    : 'Tekan Simpan Pengaturan agar dipakai.'}
                 </p>
               ) : (
                 <button
@@ -149,33 +154,32 @@ export default function GreenhouseProfileSettings({ draft, saved, onChange }: Pr
           {coordField('latitude', 'Lintang (opsional)', 90)}
           {coordField('longitude', 'Bujur (opsional)', 180)}
           <p className="col-span-2 text-xs text-gray-500">
-            Jika koordinat diisi, AI memakai prakiraan cuaca 12 jam dari Open-Meteo. Lokasi dikirim dengan ketelitian sekitar 1 km.
+            Isi koordinat agar AI memakai prakiraan cuaca 12 jam.
           </p>
         </div>
       </section>
 
       <section className={card}>
-        <h2 className="text-base font-bold text-gray-800">Penyiraman</h2>
+        <h2 className="text-base font-bold text-gray-800">Pompa & Kipas</h2>
         <div className="grid grid-cols-2 gap-3">
-          {numberField('pump_max_auto_min', 'Maks Otomatis (menit)', 1, 60)}
-          {numberField('pump_max_manual_min', 'Maks Manual (menit)', 1, 120)}
+          {numberField('pump_max_auto_min', 'Pompa Maks Otomatis (menit)', 1, 60)}
+          {numberField('pump_max_manual_min', 'Pompa Maks Manual (menit)', 1, 120)}
           {numberField('pump_cooldown_min', 'Jeda Meresap (menit)', 0, 240)}
-          {numberField('pump_flow_lpm', 'Debit Pompa (L/menit)', 0, 1000, 0.1)}
+          {numberField('pump_flow_lpm', 'Debit Pompa (L/menit, 0 = belum tahu)', 0, 1000, 0.1)}
+          {numberField('fan_max_auto_min', 'Kipas Maks Otomatis (menit)', 1, 120)}
+          {numberField('fan_max_manual_min', 'Kipas Maks Manual (menit)', 1, 240)}
           <div className="col-span-2 space-y-1">
-            <label htmlFor="cfg-strategy" className={labelCls}>Penentu Mode Otomatis</label>
+            <label htmlFor="cfg-strategy" className={labelCls}>Penentu Mode Otomatis (pompa & kipas)</label>
             <select
               id="cfg-strategy"
               value={draft.ai_strategy || 'llm'}
               onChange={(e) => onChange({ ai_strategy: e.target.value === 'rule' ? 'rule' : 'llm' })}
               className={input}
             >
-              <option value="llm">AI (dengan pengaman batas tanah)</option>
-              <option value="rule">Aturan batas tanah saja (pembanding)</option>
+              <option value="llm">AI (dengan pengaman batas)</option>
+              <option value="rule">Aturan batas saja</option>
             </select>
           </div>
-          <p className="col-span-2 text-xs text-gray-500">
-            Batas waktu hanya bekerja saat alat terhubung internet. Isi debit 0 jika belum diketahui.
-          </p>
         </div>
       </section>
     </div>

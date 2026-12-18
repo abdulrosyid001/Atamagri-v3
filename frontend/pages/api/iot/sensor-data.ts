@@ -1,7 +1,8 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
 import { ref, push, serverTimestamp, get, query, orderByChild, limitToLast } from 'firebase/database';
-import { processTelemetry, runPumpDecision } from '../../../lib/gh-pump-ai';
+import { processTelemetry, runPumpDecision, withDefaults } from '../../../lib/gh-pump-ai';
+import { isFanDecisionDue, runFanDecision } from '../../../lib/gh-fan-ai';
 import { vercelWaitUntil } from '../../../lib/wait-until';
 
 // Keputusan AI boleh selesai setelah balasan ke ESP32 terkirim
@@ -234,12 +235,22 @@ async function handlePostRequest(req: NextApiRequest, res: NextApiResponse) {
     // Di Vercel keputusan berjalan di latar; hasilnya diambil ESP32 pada pengecekan perintah berikutnya.
     // Di luar Vercel dibatasi 4 detik agar balasan tetap di bawah timeout HTTP firmware (8 detik).
     try {
-      const { decisionDue } = await processTelemetry(db, data.device_id, sensorRecord);
-      if (decisionDue) {
+      const { config: ghConfig, decisionDue } = await processTelemetry(db, data.device_id, sensorRecord);
+      // Kipas masih simulasi di website; keputusannya tidak dikirim ke ESP32
+      const fanDue = await isFanDecisionDue(db, data.device_id, sensorRecord, withDefaults(ghConfig)).catch(() => false);
+      if (decisionDue || fanDue) {
+        // Keduanya berjalan bersamaan agar tetap di bawah batas waktu fungsi
         const run = (timeoutMs: number) =>
-          runPumpDecision(db, data.device_id, { timeoutMs, force: false }).catch((e) => {
-            console.warn('AI pump decision failed:', e?.message);
-          });
+          Promise.all([
+            decisionDue &&
+              runPumpDecision(db, data.device_id, { timeoutMs, force: false }).catch((e) => {
+                console.warn('AI pump decision failed:', e?.message);
+              }),
+            fanDue &&
+              runFanDecision(db, data.device_id, { timeoutMs, force: false }).catch((e) => {
+                console.warn('AI fan decision failed:', e?.message);
+              }),
+          ]);
         const waitUntil = vercelWaitUntil();
         if (waitUntil) waitUntil(run(20000));
         else await run(4000);

@@ -47,6 +47,7 @@ import {
   soilChange,
 } from './gh-pump-logic';
 import { getForecastText } from './gh-weather';
+import { fanMinutesLeft, normalizeFanState } from './gh-fan-logic';
 
 export type { PumpMode, PumpAction } from './gh-pump-logic';
 
@@ -80,6 +81,7 @@ export interface PumpDecision {
     humidity_?: number;
     light_lux?: number;
     pump_on_before?: boolean;
+    fan_on?: boolean;
     data_age_s?: number;
   };
   mode: PumpMode;
@@ -100,24 +102,24 @@ export function deviceKey(deviceId: string): string {
 }
 
 const cfgPath = (id: string) => `greenhouse_config/${deviceKey(id)}`;
-const aiPath = (id: string, sub: string) => `greenhouse_ai/${deviceKey(id)}/${sub}`;
+export const aiPath = (id: string, sub: string) => `greenhouse_ai/${deviceKey(id)}/${sub}`;
 
 /** Firebase menolak nilai undefined */
-const clean = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+export const clean = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
-function fmtDecimalsInText(text: string): string {
+export function fmtDecimalsInText(text: string): string {
   return text.replace(/(?<![.\d])-?\d+\.\d{3,}(?![.\d])/g, (match) => {
     const n = Number(match);
     return Number.isFinite(n) ? String(round2(n)) : match;
   });
 }
 
-function recordTimeMs(r: any): number {
+export function recordTimeMs(r: any): number {
   const t = new Date(r?.received_at || r?.timestamp || '').getTime();
   return isNaN(t) ? 0 : t;
 }
 
-function withDefaults(raw: any) {
+export function withDefaults(raw: any) {
   const cfg = {
     soil_dry_min: 30,
     soil_wet_max: 75,
@@ -194,7 +196,7 @@ export async function enforcePumpLimit(db: Database, deviceId: string, raw: any)
 
 // --- Riwayat ----------------------------------------------------------------
 
-async function listOf<T>(q: any): Promise<T[]> {
+export async function listOf<T>(q: any): Promise<T[]> {
   const snap = await get(q);
   const out: T[] = [];
   snap.forEach((c: any) => {
@@ -219,7 +221,7 @@ export function getEvalEntries(db: Database, deviceId: string, n: number): Promi
 }
 
 /** Data terakhir satu perangkat */
-async function getLatestReading(db: Database, deviceId: string): Promise<any | undefined> {
+export async function getLatestReading(db: Database, deviceId: string): Promise<any | undefined> {
   const rows = await listOf<any>(
     query(ref(db, 'sensor_data'), orderByChild('device_id'), equalTo(deviceId), limitToLast(3))
   );
@@ -339,9 +341,14 @@ function extractJson(text: string): any {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
-async function askOpenRouter(
+const PUMP_SYSTEM =
+  'Kamu adalah sistem pengambil keputusan irigasi greenhouse untuk petani Indonesia. ' +
+  'Jawab HANYA dengan satu objek JSON valid tanpa teks lain, dalam Bahasa Indonesia yang sederhana.';
+
+export async function askOpenRouter(
   prompt: string,
-  timeoutMs: number
+  timeoutMs: number,
+  system: string = PUMP_SYSTEM
 ): Promise<{ model: string; json: any }> {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) throw new Error('OPENROUTER_API_KEY belum diatur');
@@ -366,9 +373,7 @@ async function askOpenRouter(
         messages: [
           {
             role: 'system',
-            content:
-              'Kamu adalah sistem pengambil keputusan irigasi greenhouse untuk petani Indonesia. ' +
-              'Jawab HANYA dengan satu objek JSON valid tanpa teks lain, dalam Bahasa Indonesia yang sederhana.',
+            content: system,
           },
           { role: 'user', content: prompt },
         ],
@@ -395,9 +400,11 @@ function buildPrompt(ctx: {
   changes: TrendChange[];
   events: IrrigationEvent[];
   forecast?: string;
+  /** Sisa menit kipas menyala, null bila mati */
+  fanLeft: number | null;
   now: number;
 }): string {
-  const { latest, cfg, health, pumpOn, changes, events, forecast, now } = ctx;
+  const { latest, cfg, health, pumpOn, changes, events, forecast, fanLeft, now } = ctx;
   const wib = new Date(now + 7 * 3600 * 1000).toISOString().slice(11, 16);
   const soil = health.sensors
     .map((s) => (s.ok ? `${s.label}: ${s.pct}%` : `${s.label}: RUSAK/TIDAK DIPAKAI (${s.problem})`))
@@ -426,26 +433,28 @@ function buildPrompt(ctx: {
     ...(forecast ? [`Prakiraan cuaca 12 jam: ${forecast}`] : []),
     `Batas ideal tanah: kering < ${cfg.soil_dry_min}%, basah >= ${cfg.soil_wet_max}%`,
     `Kondisi pompa sebenarnya: ${pumpOn ? 'ON' : 'OFF'}; debit pompa: ${flow}`,
+    `Kipas sirkulasi: ${fanLeft != null ? `ON, sisa ${fanLeft} menit` : 'OFF'}`,
     '',
     'ATURAN WAJIB (tidak boleh dilanggar):',
     `- Jika rata-rata tanah < ${cfg.soil_dry_min}% (kering) maka pump_action HARUS "ON".`,
     `- Jika rata-rata tanah >= ${cfg.soil_wet_max}% (basah) maka pump_action HARUS "OFF".`,
     '- Jika di antaranya, putuskan dari kebutuhan tanaman, tren, hasil penyiraman terakhir, suhu, cahaya, dan waktu.',
     `- duration_min antara 1 dan ${cfg.pump_max_auto_min}. Pilih durasi dari kenaikan kelembapan pada penyiraman sebelumnya bila ada.`,
+    '- Kipas yang menyala mempercepat pengeringan tanah, jadi tanah bisa turun lebih cepat dari tren.',
     '- Jangan menyiram berlebihan. Jangan menebak data yang tidak diketahui; sebutkan bila itu memengaruhi saran.',
     'Format jawaban JSON:',
     '{"pump_action":"ON"|"OFF","duration_min":angka,"next_check_min":10..60,"urgency":"rendah"|"sedang"|"tinggi",',
-    '"confidence":0..1,"reason":"alasan singkat 1 kalimat","summary":"rangkuman kondisi greenhouse 2-3 kalimat",',
-    '"recommendations":["2-4 saran praktis untuk petani"]}',
+    '"confidence":0..1,"reason":"alasan singkat 1 kalimat","summary":"kondisi air dan tanah 1-2 kalimat",',
+    '"recommendations":["1-3 saran praktis soal penyiraman"]}',
   ].join('\n');
 }
 
-const URGENCIES: Urgency[] = ['rendah', 'sedang', 'tinggi'];
+export const URGENCIES: Urgency[] = ['rendah', 'sedang', 'tinggi'];
 
 /** Kunci agar halaman web dan data masuk tidak menjalankan keputusan bersamaan */
-async function acquireLock(db: Database, deviceId: string): Promise<boolean> {
+export async function acquireLock(db: Database, deviceId: string, name = 'lock'): Promise<boolean> {
   const id = Math.random().toString(36).slice(2);
-  const res = await runTransaction(ref(db, aiPath(deviceId, 'lock')), (cur) =>
+  const res = await runTransaction(ref(db, aiPath(deviceId, name)), (cur) =>
     cur && Date.now() - cur.at < LOCK_MS ? undefined : { at: Date.now(), id }
   );
   return res.committed && res.snapshot.val()?.id === id;
@@ -471,15 +480,17 @@ export async function runPumpDecision(
 }
 
 async function decide(db: Database, deviceId: string, timeoutMs: number, force: boolean): Promise<PumpDecision | null> {
-  const [cfgSnap, schedSnap, latest, trend, events] = await Promise.all([
+  const [cfgSnap, schedSnap, latest, trend, events, fanSnap] = await Promise.all([
     get(ref(db, cfgPath(deviceId))),
     get(ref(db, aiPath(deviceId, 'schedule'))),
     getLatestReading(db, deviceId),
     getTrend(db, deviceId, 31),
     getIrrigations(db, deviceId, 10),
+    get(ref(db, `greenhouse_fan/${deviceKey(deviceId)}`)),
   ]);
   const now = Date.now();
   const cfg = withDefaults(cfgSnap.val());
+  const fanLeft = fanMinutesLeft(normalizeFanState(fanSnap.val()), now);
   const mode: PumpMode = cfg.pump_mode;
   const strategy: AiStrategy = cfg.ai_strategy;
   const health = assessSoil(latest, cfg);
@@ -522,7 +533,7 @@ async function decide(db: Database, deviceId: string, timeoutMs: number, force: 
         .filter((c): c is TrendChange => !!c);
       const forecast = await getForecastText(cfg.latitude, cfg.longitude);
       const { model: usedModel, json } = await askOpenRouter(
-        buildPrompt({ latest, cfg, health, pumpOn, changes, events, forecast, now }),
+        buildPrompt({ latest, cfg, health, pumpOn, changes, events, forecast, fanLeft, now }),
         timeoutMs
       );
       const action = String(json.pump_action).toUpperCase();
@@ -606,6 +617,7 @@ async function decide(db: Database, deviceId: string, timeoutMs: number, force: 
       humidity_: num(latest?.humidity_),
       light_lux: num(latest?.light_lux),
       pump_on_before: pumpOn,
+      fan_on: fanLeft != null,
       data_age_s: isFinite(dataAgeMs) ? Math.round(dataAgeMs / 1000) : undefined,
     },
     mode,

@@ -2,7 +2,9 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { db } from '../../../lib/firebase';
 import { ref, get } from 'firebase/database';
 import { mutateConfig, requestDecisionSoon } from '../../../lib/gh-pump-ai';
+import { requestFanDecisionSoon } from '../../../lib/gh-fan-ai';
 import { AiStrategy, DEFAULT_LIMITS, GROWTH_STAGES, clamp } from '../../../lib/gh-pump-logic';
+import { FAN_DEFAULTS } from '../../../lib/gh-fan-logic';
 
 
 export interface CloudGreenhouseConfig {
@@ -44,6 +46,9 @@ export interface CloudGreenhouseConfig {
   pump_cooldown_min: number;
   /** Debit pompa liter/menit, 0 = tidak diketahui */
   pump_flow_lpm: number;
+  /** Kipas (simulasi): lama menyala maksimal per keputusan AI dan mode manual (menit) */
+  fan_max_auto_min: number;
+  fan_max_manual_min: number;
   /** Penentu keputusan mode otomatis */
   ai_strategy: AiStrategy;
   crop_type: string;
@@ -86,6 +91,7 @@ export function getDefaultCloudConfig(deviceId = 'ESP32-GH-001'): CloudGreenhous
     pump_on: false,
     ...DEFAULT_LIMITS,
     pump_flow_lpm: 0,
+    ...FAN_DEFAULTS,
     ai_strategy: 'llm',
     crop_type: '',
     growth_stage: '',
@@ -168,6 +174,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         pump_max_manual_min: Math.round(clamp(b.pump_max_manual_min, 1, 120, current.pump_max_manual_min)),
         pump_cooldown_min: Math.round(clamp(b.pump_cooldown_min, 0, 240, current.pump_cooldown_min)),
         pump_flow_lpm: clamp(b.pump_flow_lpm, 0, 1000, current.pump_flow_lpm),
+        fan_max_auto_min: Math.round(clamp(b.fan_max_auto_min, 1, 120, current.fan_max_auto_min ?? FAN_DEFAULTS.fan_max_auto_min)),
+        fan_max_manual_min: Math.round(clamp(b.fan_max_manual_min, 1, 240, current.fan_max_manual_min ?? FAN_DEFAULTS.fan_max_manual_min)),
         ai_strategy: b.ai_strategy === 'rule' || b.ai_strategy === 'llm' ? b.ai_strategy : current.ai_strategy,
         crop_type: text(b.crop_type, current.crop_type),
         growth_stage:
@@ -188,7 +196,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
 
       const { config } = await mutateConfig(db, deviceId, (cur) => buildNext({ ...defaults, ...cur }));
       // Batas atau kalibrasi baru: nilai ulang tanpa menunggu jadwal lama
-      await requestDecisionSoon(db, deviceId);
+      await Promise.all([requestDecisionSoon(db, deviceId), requestFanDecisionSoon(db, deviceId)]);
       return res.status(200).json({ success: true, config: { ...defaults, ...config } });
     } catch (error: any) {
       return res.status(500).json({ success: false, error: error.message });

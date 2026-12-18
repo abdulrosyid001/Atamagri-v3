@@ -26,6 +26,7 @@ import {
   Gauge,
   BatteryCharging,
   Bot,
+  Fan,
   FlaskConical,
 } from 'lucide-react';
 import {
@@ -41,6 +42,8 @@ import {
 } from 'recharts';
 import type { CloudGreenhouseConfig } from '../../pages/api/gh/config';
 import AiPumpPanel from './AiPumpPanel';
+import AiFanPanel from './AiFanPanel';
+import { FAN_DEFAULTS } from '../../lib/gh-fan-logic';
 import { AlertList } from './AiPumpInsights';
 import GreenhouseProfileSettings from './GreenhouseProfileSettings';
 import { plantLabel } from '../../lib/gh-plant-profile';
@@ -120,6 +123,7 @@ const DEFAULT_CFG: CloudGreenhouseConfig = {
   pump_on: false,
   ...DEFAULT_LIMITS,
   pump_flow_lpm: 0,
+  ...FAN_DEFAULTS,
   ai_strategy: 'llm',
   crop_type: '',
   growth_stage: '',
@@ -301,7 +305,7 @@ function solarPowerOf(r?: SensorRecord | null): number | undefined {
 }
 
 export default function GreenhouseDashboard({ embedded = false }: { embedded?: boolean }) {
-  const [activeTab, setActiveTab] = useState<'monitor' | 'ai' | 'config'>('monitor');
+  const [activeTab, setActiveTab] = useState<'monitor' | 'ai' | 'fan' | 'config'>('monitor');
   const [chartTab, setChartTab] = useState<'soil' | 'air' | 'light'>('soil');
   const [solarChartTab, setSolarChartTab] = useState<'power' | 'voltage' | 'current'>('power');
   const [showAllHistory, setShowAllHistory] = useState(false);
@@ -915,6 +919,20 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === 'fan'}
+          onClick={() => setActiveTab('fan')}
+          className={`inline-flex items-center gap-2 h-10 px-3 sm:px-4 whitespace-nowrap rounded-md text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600 ${
+            activeTab === 'fan'
+              ? 'bg-white text-gray-800'
+              : 'text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          <Fan className="w-4 h-4" strokeWidth={1.75} />
+          AI Kipas
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === 'config'}
           onClick={() => setActiveTab('config')}
           className={`inline-flex items-center gap-2 h-10 px-3 sm:px-4 whitespace-nowrap rounded-md text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-green-600 ${
@@ -1177,7 +1195,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-bold text-gray-800 flex items-center gap-2">
                 <Sprout className="w-4 h-4 text-green-600" strokeWidth={2} />
-                Kelembaban Tanah
+                Kelembapan Tanah
               </h2>
               <span className="inline-flex items-center gap-2 text-xs font-medium text-gray-500 tabular-nums">
                 <span className="w-3 h-2 rounded-sm bg-green-600/25 border border-green-600/45" />
@@ -1267,7 +1285,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                 <div className="border-l border-gray-100 pl-3">
                   <div className="text-xs text-gray-500 flex items-center gap-1">
                     <Droplets className="w-3.5 h-3.5 text-blue-600" strokeWidth={2} />
-                    Kelembaban
+                    Kelembapan
                   </div>
                   <div className="text-2xl font-bold text-gray-800 tabular-nums mt-0.5">
                     {latest?.humidity_ != null ? `${fmtNum(latest.humidity_)}%` : '--'}
@@ -1311,10 +1329,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="text-sm font-semibold text-gray-800 truncate">
-                      Monitoring pH Tanah
-                    </span>
-                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-500 shrink-0">
-                      Dummy
+                      pH Tanah
                     </span>
                   </div>
                   <span className={`text-xs font-semibold px-2 py-0.5 rounded-md shrink-0 ${phInfo.cls}`}>
@@ -1329,9 +1344,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     <span className="text-sm font-semibold text-gray-500">pH</span>
                   </div>
                   <span className="text-xs text-gray-500 tabular-nums">
-                    {latestPh != null && Number.isFinite(latestPh)
-                      ? 'Ideal 5.5 - 7.5 pH'
-                      : 'Ideal 5.5 - 7.5 pH · Sensor belum terpasang'}
+                    Ideal 5,5 - 7,5
                   </span>
                 </div>
                 <div className="relative h-2.5 w-full rounded-md bg-gray-100 overflow-hidden">
@@ -1360,17 +1373,11 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               <div>
                 <h2 className="text-base font-bold text-gray-800 flex items-center gap-2">
                   <Sun className="w-4 h-4 text-amber-500" strokeWidth={2} />
-                  Solar &amp; Daya Monitoring
+                  Solar &amp; Daya
                 </h2>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  {hasInaSolar
-                    ? 'Perbandingan daya masuk panel surya (INA219) terhadap kebutuhan daya rangkaian ESP32.'
-                    : isEspPowerEst
-                    ? `INA219 belum terdeteksi — menampilkan estimasi daya rangkaian ESP32${
-                        latest?.sim_vbat_V != null ? ' & VBAT SIM7600' : ''
-                      }.`
-                    : 'Pantau karakteristik keluaran panel surya dan kecukupan backup daya rangkaian.'}
-                </p>
+                {!hasInaSolar && isEspPowerEst && (
+                  <p className="text-xs text-gray-500 mt-0.5">INA219 belum terdeteksi, angka daya di bawah adalah estimasi ESP32.</p>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {pvVoltage != null && (
@@ -1412,7 +1419,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               <div className="rounded-xl bg-gray-50 border border-gray-200 p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-gray-800">
-                    Status Backup Solar vs Beban Rangkaian
+                    Solar vs Beban
                   </span>
                   <span
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold ${
@@ -1519,8 +1526,8 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                       ? latest?.esp_vdd_V != null
                         ? `Suplai SIM7600 • VDD ESP ${fmtNum(latest.esp_vdd_V)} V`
                         : 'Tegangan suplai modem SIM7600'
-                      : 'Rel internal 3.3V ESP32'
-                    : 'Tegangan keluaran panel',
+                      : 'Tegangan ESP32'
+                    : 'Tegangan panel',
                   icon: Gauge,
                 },
                 {
@@ -1537,8 +1544,8 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                           : `${fmtNum(latest?.solar_energy_wh ?? 0)} Wh`
                       }`
                     : isEspPowerEst
-                    ? 'V × I (estimasi software)'
-                    : 'V × I',
+                    ? 'Estimasi'
+                    : '',
                   icon: Zap,
                 },
                 {
@@ -1609,17 +1616,8 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-emerald-950">
-                    Penghematan Listrik &amp; Estimasi Biaya (Data Real)
+                    Penghematan Listrik
                   </h3>
-                  <p className="text-[11px] text-emerald-800/80 mt-0.5 tabular-nums">
-                    {avgRealSolarW != null || avgRealLoadW != null
-                      ? `Rata-rata real: Solar ${
-                          avgRealSolarW != null ? `${fmtNum(avgRealSolarW)} W` : '--'
-                        } (${realSolarSamples.length} data) · Beban ~${
-                          avgRealLoadW != null ? `${fmtNum(avgRealLoadW)} W` : '--'
-                        } (${realLoadSamples.length} data)`
-                      : 'Dihitung otomatis dari rata-rata daya real INA219 & beban rangkaian.'}
-                  </p>
                 </div>
                 <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-white border border-emerald-200 text-[11px] font-semibold text-emerald-800 tabular-nums">
                   Tarif: Rp {plnTariffIdr.toLocaleString('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}/kWh
@@ -1656,7 +1654,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     {estDailySolarRp != null ? `${fmtRupiah(estDailySolarRp)}/hari` : 'Rp --'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
-                    Solar: {estDailySolarWh != null ? `${fmtNum(estDailySolarWh)} Wh/hari (5 jam/hari)` : 'Menunggu data INA219'}
+                    Solar: {estDailySolarWh != null ? `${fmtNum(estDailySolarWh)} Wh/hari (5 jam/hari)` : 'Menunggu INA219'}
                   </div>
                   <div className="pt-1.5 border-t border-gray-100 text-[11px] text-gray-600 space-y-0.5 tabular-nums">
                     <div>
@@ -1677,14 +1675,14 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
                 {/* 3. Estimasi Per Bulan (30 Hari) */}
                 <div className="rounded-lg bg-white border border-emerald-100 p-3.5 space-y-1.5">
-                  <div className="text-[11px] font-semibold text-gray-500">Estimasi Per Bulan (30 Hari)</div>
+                  <div className="text-[11px] font-semibold text-gray-500">Estimasi Per Bulan</div>
                   <div className="text-xl font-bold text-emerald-700 tabular-nums leading-tight">
                     {estMonthlySolarRp != null ? `${fmtRupiah(estMonthlySolarRp)}/bln` : 'Rp --'}
                   </div>
                   <div className="text-[11px] text-gray-500 tabular-nums">
                     {estMonthlySolarKwh != null
                       ? `Solar: ${fmtNum(estMonthlySolarKwh)} kWh/bln · ~${fmtRupiah(estYearlySolarRp)}/thn`
-                      : 'Menunggu data INA219'}
+                      : 'Menunggu INA219'}
                   </div>
                   <div className="pt-1.5 border-t border-gray-100 text-[11px] text-gray-600 space-y-0.5 tabular-nums">
                     <div>
@@ -1999,6 +1997,8 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
           onChanged={fetchAll}
           notify={notify}
         />
+      ) : activeTab === 'fan' ? (
+        <AiFanPanel deviceId={deviceId} config={config} latest={latest} isOnline={isOnline} notify={notify} />
       ) : (
         /* Settings & Calibration View */
         <div className="space-y-5">
@@ -2009,8 +2009,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                 Kalibrasi Sensor Tanah
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Saat sensor kering, tekan Ambil pada Kering. Saat sensor di tanah basah, tekan Ambil pada Basah. Nilai ADC ESP32 ada di rentang 0–4095.{' '}
-                Sensor 4 &amp; 5 masih dummy: nilainya disimpan, tapi baru dipakai setelah firmware ESP32 mendukung sensor tersebut.
+                Tekan Ambil pada Kering saat sensor kering, dan pada Basah saat sensor di tanah basah.
               </p>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -2181,7 +2180,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                 </div>
                 <div className="col-span-2 space-y-1.5 pt-2 border-t border-gray-100">
                   <label htmlFor="cfg-pln-tariff" className="text-xs font-medium text-gray-500">
-                    Tarif Listrik PLN (Rp / kWh) untuk Hitung Penghematan
+                    Tarif Listrik PLN (Rp/kWh)
                   </label>
                   <input
                     id="cfg-pln-tariff"
@@ -2229,7 +2228,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
 
             <section className="rounded-xl bg-white border border-gray-200 shadow p-5 space-y-4">
               <h2 className="text-base font-bold text-gray-800">
-                Label &amp; Timer Pengambilan Data
+                Label &amp; Interval
               </h2>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
@@ -2253,7 +2252,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     }}
                     className="h-11 w-full px-3 rounded-lg bg-gray-50 border border-gray-200 text-sm tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-600"
                   />
-                  <p className="text-[11px] text-gray-400">Rentang 5–3600 detik (maks 1 jam)</p>
+                  <p className="text-[11px] text-gray-400">5–3600 detik</p>
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="cfg-web-refresh-sec" className="text-xs font-medium text-gray-500">
@@ -2276,7 +2275,7 @@ export default function GreenhouseDashboard({ embedded = false }: { embedded?: b
                     }}
                     className="h-11 w-full px-3 rounded-lg bg-gray-50 border border-gray-200 text-sm tabular-nums focus:bg-white focus:outline-none focus:ring-2 focus:ring-green-600"
                   />
-                  <p className="text-[11px] text-gray-400">Rentang 5–300 detik (hitung mundur Live)</p>
+                  <p className="text-[11px] text-gray-400">5–300 detik</p>
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="cfg-lbl1" className="text-xs font-medium text-gray-500">

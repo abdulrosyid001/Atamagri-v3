@@ -6,7 +6,6 @@ import {
   PowerOff,
   RotateCcw,
   AlertTriangle,
-  CheckCircle2,
   Clock,
   ChevronDown,
   ChevronUp,
@@ -58,7 +57,7 @@ const fmtTime = (iso?: string) => {
 };
 
 const sourceLabel = (d: PumpDecision) =>
-  d.source === 'ai' ? 'Model AI' : d.source === 'safety' ? 'Pengaman batas ideal' : 'Aturan cadangan';
+  d.source === 'ai' ? 'AI' : d.source === 'safety' ? 'Pengaman' : 'Aturan batas';
 
 export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChanged, notify }: Props) {
   const [aiLatest, setAiLatest] = useState<PumpDecision | null>(null);
@@ -176,18 +175,9 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
     }
   };
 
-  // Rangkuman dari riwayat keputusan
-  const stats = (() => {
-    const on = log.filter((d) => d.action === 'ON').length;
-    const applied = log.filter((d) => d.applied).length;
-    const fromAi = log.filter((d) => d.source === 'ai').length;
-    return { total: log.length, on, off: log.length - on, applied, fromAi };
-  })();
-
   const card = 'rounded-xl bg-white border border-gray-200 shadow';
   const sectionTitle = 'font-sans text-sm font-semibold text-gray-800';
   const muted = 'text-gray-500';
-  const pct = (v?: number) => `${Math.round((v || 0) * 100)}%`;
   const visibleLog = showAllLog ? log : log.slice(0, 5);
 
   return (
@@ -199,7 +189,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={2} />
           <span>
-            Kunci AI belum diatur di server, jadi keputusan sementara memakai aturan batas ideal.
+            Kunci AI belum diatur di server, jadi keputusan memakai aturan batas.
           </span>
         </div>
       )}
@@ -298,26 +288,18 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
 
           <p className={`text-sm ${muted}`}>
             {mode === 'manual'
-              ? `Anda yang menyalakan/mematikan pompa, maksimal ${config.pump_max_manual_min} menit sekali menyala.`
+              ? `Maksimal ${config.pump_max_manual_min} menit sekali menyala.`
               : mode === 'ai'
-              ? `${config.ai_strategy === 'rule' ? 'Aturan batas tanah' : 'AI'} mengatur pompa, maksimal ${config.pump_max_auto_min} menit sekali siram. Klik Nyalakan/Matikan untuk ambil alih ke Manual.`
-              : 'Pompa saat ini diatur alat. Klik Nyalakan/Matikan atau pilih mode di atas untuk mengendalikannya dari web.'}
+              ? `${config.ai_strategy === 'rule' ? 'Aturan batas' : 'AI'} mengatur pompa, maksimal ${config.pump_max_auto_min} menit sekali siram. Tekan Nyalakan/Matikan untuk beralih ke Manual.`
+              : 'Pompa diatur alat. Pilih mode di atas untuk mengendalikannya dari web.'}
+            {mode !== 'local' && ' Batas waktu tidak berlaku saat alat offline.'}
           </p>
-          {mode !== 'local' && (
-            <p className={`text-xs ${muted}`}>
-              Batas waktu ini dikirim dari server, jadi tidak bekerja saat alat kehilangan internet.
-            </p>
-          )}
 
-          {mode !== 'local' && (
-            <div className={`flex items-center gap-2 text-xs ${synced ? 'text-green-700' : 'text-amber-600'}`}>
-              {synced ? <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={2} /> : <Clock className="w-4 h-4 shrink-0" strokeWidth={2} />}
+          {mode !== 'local' && !synced && (
+            <div className="flex items-center gap-2 text-xs text-amber-600">
+              <Clock className="w-4 h-4 shrink-0" strokeWidth={2} />
               <span>
-                Perintah web: <span className="font-semibold">{commandOn ? 'ON' : 'OFF'}</span>
-                {' · '}
-                {synced
-                  ? 'sudah diterapkan alat'
-                  : `menunggu alat menerima (v${config.version}, alat v${latest?.config_version ?? '-'})`}
+                Menunggu alat menerima perintah <span className="font-semibold">{commandOn ? 'ON' : 'OFF'}</span>
               </span>
             </div>
           )}
@@ -367,14 +349,12 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                   Pompa sebaiknya {aiLatest.action === 'ON' ? 'menyala' : 'mati'}
                   {aiLatest.action === 'ON' && aiLatest.duration_min ? ` ${aiLatest.duration_min} menit` : ''}
                 </span>
-                {aiLatest.urgency && (
+                {aiLatest.urgency && aiLatest.urgency !== 'rendah' && (
                   <span
                     className={`text-xs font-semibold px-2 py-0.5 rounded-md ${
                       aiLatest.urgency === 'tinggi'
                         ? 'bg-red-50 text-red-600'
-                        : aiLatest.urgency === 'sedang'
-                        ? 'bg-amber-50 text-amber-600'
-                        : 'bg-gray-100 text-gray-500'
+                          : 'bg-amber-50 text-amber-600'
                     }`}
                   >
                     Urgensi {aiLatest.urgency}
@@ -384,13 +364,8 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
               <p className="text-sm text-gray-800 leading-relaxed">{fmtDecimalsInText(aiLatest.reason)}</p>
               <p className={`text-xs ${muted}`}>
                 {sourceLabel(aiLatest)}
-                {aiLatest.source === 'ai' ? ` · keyakinan menurut AI ${pct(aiLatest.confidence)}` : ''} ·{' '}
-                {aiLatest.applied
-                  ? 'dikirim ke pompa'
-                  : aiLatest.mode === 'ai'
-                  ? 'tidak ada perubahan'
-                  : 'saran saja'}
-                {aiLatest.mode === 'ai' && aiLatest.next_check_min ? ` · cek lagi ${aiLatest.next_check_min} menit kemudian` : ''}
+                {aiLatest.mode === 'ai' ? (aiLatest.applied ? ' · dikirim ke pompa' : '') : ' · saran saja'}
+                {aiLatest.mode === 'ai' && aiLatest.next_check_min ? ` · cek lagi ${aiLatest.next_check_min} menit` : ''}
               </p>
 
               <dl className="grid grid-cols-4 pt-2">
@@ -408,36 +383,33 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
               </dl>
               {aiLatest.inputs?.sensors_total != null && aiLatest.inputs.sensors_ok !== aiLatest.inputs.sensors_total && (
                 <p className="text-xs text-amber-600">
-                  Rata-rata tanah dihitung dari {aiLatest.inputs.sensors_ok} dari {aiLatest.inputs.sensors_total} sensor. Sensor bermasalah tidak dipakai.
+                  Rata-rata tanah dari {aiLatest.inputs.sensors_ok} dari {aiLatest.inputs.sensors_total} sensor.
+
                 </p>
               )}
             </div>
 
-            {/* Rangkuman */}
-            {aiLatest.summary && (
-              <div className="px-5 sm:px-6 py-5 space-y-1.5">
-                <h3 className={sectionTitle}>Rangkuman</h3>
-                <p className="text-sm text-gray-800 leading-relaxed">{fmtDecimalsInText(aiLatest.summary)}</p>
+            {/* Rangkuman & saran */}
+            {(aiLatest.summary || aiLatest.recommendations?.length > 0) && (
+              <div className="px-5 sm:px-6 py-5 space-y-2.5">
+                {aiLatest.summary && (
+                  <p className="text-sm text-gray-800 leading-relaxed">{fmtDecimalsInText(aiLatest.summary)}</p>
+                )}
+                {aiLatest.recommendations?.length > 0 && (
+                  <>
+                    <h3 className={sectionTitle}>Saran</h3>
+                    <ol className="space-y-2">
+                      {aiLatest.recommendations.map((r, i) => (
+                        <li key={i} className="flex gap-3 text-sm text-gray-800 leading-relaxed">
+                          <span className="w-5 shrink-0 text-right font-semibold text-green-600 tabular-nums">{i + 1}.</span>
+                          <span>{fmtDecimalsInText(r)}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </>
+                )}
               </div>
             )}
-
-            {/* Rekomendasi */}
-            <div className="px-5 sm:px-6 py-5 space-y-2.5">
-              <h3 className={sectionTitle}>Rekomendasi untuk petani</h3>
-              {aiLatest.recommendations?.length ? (
-                <ol className="space-y-2">
-                  {aiLatest.recommendations.map((r, i) => (
-                    <li key={i} className="flex gap-3 text-sm text-gray-800 leading-relaxed">
-                      <span className="w-5 shrink-0 text-right font-semibold text-green-600 tabular-nums">{i + 1}.</span>
-                      <span>{fmtDecimalsInText(r)}</span>
-                    </li>
-                  ))}
-                </ol>
-              ) : (
-                <p className={`text-sm ${muted}`}>Rekomendasi muncul setelah analisis AI berhasil.</p>
-              )}
-              {aiLatest.model && <p className={`text-[11px] ${muted} pt-1`}>Model: {aiLatest.model}</p>}
-            </div>
           </div>
         )}
       </section>
@@ -450,11 +422,7 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
           <h2 id="log-title" className="text-base font-bold text-gray-800">
             Riwayat keputusan
           </h2>
-          <p className={`text-xs ${muted} mt-0.5`}>
-            {stats.total
-              ? `${stats.total} keputusan terakhir · ${stats.on} ON, ${stats.off} OFF · ${stats.applied} dikirim ke pompa · ${stats.fromAi} dari model AI`
-              : 'Belum ada riwayat keputusan.'}
-          </p>
+          {!log.length && <p className={`text-xs ${muted} mt-0.5`}>Belum ada keputusan.</p>}
         </div>
 
         {log.length > 0 && (
@@ -473,8 +441,8 @@ export default function AiPumpPanel({ deviceId, config, latest, isOnline, onChan
                     </div>
                     <p className="text-sm text-gray-800 mt-0.5">{fmtDecimalsInText(d.reason)}</p>
                     <p className={`text-xs ${muted} mt-0.5`}>
-                      {d.mode === 'ai' ? 'Mode AI' : d.mode === 'manual' ? 'Mode manual' : 'Diatur alat'} ·{' '}
                       {sourceLabel(d)}
+                      {d.mode !== 'ai' ? ' · saran saja' : ''}
                       {d.inputs?.soil_avg != null ? ` · tanah ${fmtNum(d.inputs.soil_avg)}%` : ''}
                     </p>
                   </div>

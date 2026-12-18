@@ -47,9 +47,7 @@ export function IrrigationSection({ events, flowLpm }: { events: IrrigationEvent
         <h2 id="irrigation-title" className="text-base font-bold text-gray-800">
           Riwayat penyiraman
         </h2>
-        <p className="text-xs text-gray-500 mt-0.5">
-          {events.length ? 'Dicatat dari kondisi relay, bukan dari perintah web.' : 'Belum ada penyiraman tercatat.'}
-        </p>
+        {!events.length && <p className="text-xs text-gray-500 mt-0.5">Belum ada penyiraman tercatat.</p>}
       </div>
       {events.length > 0 && (
         <ul className="divide-y divide-gray-100 border-t border-gray-100">
@@ -102,7 +100,7 @@ export function EvaluationSection({ deviceId }: { deviceId: string }) {
             Evaluasi 14 hari
           </h2>
           <p className="text-xs text-gray-500 mt-0.5">
-            Bandingkan AI dengan aturan batas. Ganti penentunya di Pengaturan.
+            AI dibandingkan dengan aturan batas.
           </p>
         </div>
         <button
